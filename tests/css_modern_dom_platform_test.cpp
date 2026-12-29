@@ -118,7 +118,7 @@ void TestCssTransitions() {
     document.getElementById("box").classList.add("active");
     document.getElementById("stepBox").classList.add("go");
     document.getElementById("delayedBox").classList.add("show");
-  )JS");
+  )JS", false);
   EXPECT_TRUE(r.ok);
   tab.updateAndRender();
 
@@ -201,7 +201,7 @@ void TestContainerQueries() {
   EXPECT_TRUE(b1->computedStyle.background_color.green > 0.9f);
   EXPECT_TRUE(b2->computedStyle.background_color.red > 0.9f);
 
-  const auto& fb = tab.compositor().framebuffer();
+  const auto& fb = tab.framebuffer();
   uint8_t r1 = 0, g1 = 0, bl1 = 0;
   uint8_t r2 = 0, g2 = 0, bl2 = 0;
   GetPixelRgb(fb, 50, 30, r1, g1, bl1);    // b1 (зелёный)
@@ -259,7 +259,7 @@ void TestModernCssGeometryAndVisuals() {
     EXPECT_NEAR(mxb->borderBox().width, 140.0, 2.0);
   }
 
-  const auto& fb = tab.compositor().framebuffer();
+  const auto& fb = tab.framebuffer();
   // radial-gradient: центр (50, 130) ближе к красному, угол (5, 85) ближе к синему
   uint8_t rc = 0, gc = 0, bc = 0, re = 0, ge = 0, be = 0;
   GetPixelRgb(fb, 50, 130, rc, gc, bc);
@@ -338,8 +338,8 @@ void TestDialogAndPopoverApi() {
   )JS");
   EXPECT_TRUE(res.ok);
   EXPECT_TRUE(res.value.isObject());
-  auto getS = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toString(); };
-  auto getB = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toBoolean(); };
+  auto getS = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toString(); };
+  auto getB = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toBoolean(); };
 
   EXPECT_TRUE(getB("openAfterModal"));
   EXPECT_TRUE(getS("doubleModalErr").find("InvalidStateError") != std::string::npos);
@@ -365,8 +365,8 @@ void TestDialogAndPopoverApi() {
     ({ open: dlg.open, rv: dlg.returnValue });
   )JS");
   EXPECT_TRUE(res2.ok);
-  EXPECT_TRUE(!res2.value.objVal->get("open", &tab.jsRuntime(), res2.value.objVal).toBoolean());
-  EXPECT_EQ(res2.value.objVal->get("rv", &tab.jsRuntime(), res2.value.objVal).toString(), "accepted");
+  EXPECT_TRUE(!res2.value.objVal->get("open", &tab.ensureJsRuntime(), res2.value.objVal).toBoolean());
+  EXPECT_EQ(res2.value.objVal->get("rv", &tab.ensureJsRuntime(), res2.value.objVal).toString(), "accepted");
   tab.updateAndRender();
   EXPECT_TRUE(tab.presShell().findBoxForElement(dlg) == nullptr);
 }
@@ -414,9 +414,9 @@ void TestRangeAndSelection() {
        selStr, selCount1, firstRangeText, selCount0, selCountAfterAdd });
   )JS");
   EXPECT_TRUE(res.ok);
-  auto getS = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toString(); };
-  auto getN = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toNumber(); };
-  auto getB = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toBoolean(); };
+  auto getS = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toString(); };
+  auto getN = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toNumber(); };
+  auto getB = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toBoolean(); };
 
   EXPECT_EQ(getS("fullText"), "Hello Mozilla Firefox!");
   EXPECT_EQ(getS("subText"), "CDEF");
@@ -478,9 +478,9 @@ void TestLocationAndHistory() {
        pops: pops.join("|") });
   )JS");
   EXPECT_TRUE(res.ok);
-  auto getS = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toString(); };
-  auto getN = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toNumber(); };
-  auto getB = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toBoolean(); };
+  auto getS = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toString(); };
+  auto getN = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toNumber(); };
+  auto getB = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toBoolean(); };
 
   EXPECT_EQ(getS("initProto"), "https:");
   EXPECT_EQ(getS("initHost"), "app.mozilla.org:8443");
@@ -562,8 +562,8 @@ void TestEsModules() {
   auto res = tab.evalJs("window.__esmResult");
   EXPECT_TRUE(res.ok);
   EXPECT_TRUE(res.value.isObject());
-  auto getS = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toString(); };
-  auto getN = [&](const char* k) { return res.value.objVal->get(k, &tab.jsRuntime(), res.value.objVal).toNumber(); };
+  auto getS = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toString(); };
+  auto getN = [&](const char* k) { return res.value.objVal->get(k, &tab.ensureJsRuntime(), res.value.objVal).toNumber(); };
 
   // Модуль counter импортирован и напрямую, и из facade.js -> обязан выполниться строго 1 раз (кэш графа)!
   EXPECT_EQ(getN("loads"), 1.0);
