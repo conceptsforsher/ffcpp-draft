@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <limits>
+#include <sstream>
 #include <utility>
 
 namespace network::cookie {
@@ -660,6 +662,219 @@ size_t CookieService::ClearForHost(std::string_view host) {
 }
 
 void CookieService::ClearAll() { mCookies.clear(); }
+
+namespace {
+
+std::string EscapeCookieJson(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          out.push_back(' ');
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+void SkipJsonWs(std::string_view s, size_t& i) {
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+    ++i;
+  }
+}
+
+bool ParseJsonString(std::string_view s, size_t& i, std::string& out) {
+  SkipJsonWs(s, i);
+  if (i >= s.size() || s[i] != '"') return false;
+  ++i;
+  out.clear();
+  while (i < s.size()) {
+    char c = s[i++];
+    if (c == '"') return true;
+    if (c == '\\' && i < s.size()) {
+      char e = s[i++];
+      switch (e) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        default: out.push_back(e); break;
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return false;
+}
+
+bool ParseJsonInt64(std::string_view s, size_t& i, int64_t& out) {
+  SkipJsonWs(s, i);
+  if (i >= s.size()) return false;
+  size_t start = i;
+  if (s[i] == '-') ++i;
+  if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+  while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+  std::string tmp(s.substr(start, i - start));
+  out = std::strtoll(tmp.c_str(), nullptr, 10);
+  return true;
+}
+
+bool ParseJsonBool(std::string_view s, size_t& i, bool& out) {
+  SkipJsonWs(s, i);
+  if (s.substr(i, 4) == "true") {
+    out = true;
+    i += 4;
+    return true;
+  }
+  if (s.substr(i, 5) == "false") {
+    out = false;
+    i += 5;
+    return true;
+  }
+  return false;
+}
+
+void SkipJsonValue(std::string_view s, size_t& i) {
+  SkipJsonWs(s, i);
+  if (i >= s.size()) return;
+  if (s[i] == '"') {
+    std::string dummy;
+    ParseJsonString(s, i, dummy);
+    return;
+  }
+  if (s[i] == '{' || s[i] == '[') {
+    char open = s[i++];
+    char close = (open == '{') ? '}' : ']';
+    int depth = 1;
+    while (i < s.size() && depth > 0) {
+      if (s[i] == '"') {
+        std::string dummy;
+        ParseJsonString(s, i, dummy);
+        continue;
+      }
+      if (s[i] == open) ++depth;
+      else if (s[i] == close) --depth;
+      ++i;
+    }
+    return;
+  }
+  while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;
+}
+
+}  // namespace
+
+std::string CookieService::SerializeJson(bool includeSession) const {
+  std::ostringstream oss;
+  oss << "{\"version\":1,\"cookies\":[";
+  bool first = true;
+  for (const auto& c : mCookies) {
+    if (!includeSession && c.isSession) continue;
+    if (!first) oss << ",";
+    first = false;
+    oss << "{\"name\":\"" << EscapeCookieJson(c.name)
+        << "\",\"value\":\"" << EscapeCookieJson(c.value)
+        << "\",\"host\":\"" << EscapeCookieJson(c.host)
+        << "\",\"path\":\"" << EscapeCookieJson(c.path)
+        << "\",\"partitionKey\":\"" << EscapeCookieJson(c.partitionKey)
+        << "\",\"creationTime\":" << c.creationTime
+        << ",\"lastAccessed\":" << c.lastAccessed
+        << ",\"expiry\":" << c.expiry
+        << ",\"isSession\":" << (c.isSession ? "true" : "false")
+        << ",\"isSecure\":" << (c.isSecure ? "true" : "false")
+        << ",\"isHttpOnly\":" << (c.isHttpOnly ? "true" : "false")
+        << ",\"isDomain\":" << (c.isDomain ? "true" : "false")
+        << ",\"sameSite\":" << static_cast<int>(c.sameSite) << "}";
+  }
+  oss << "]}";
+  return oss.str();
+}
+
+size_t CookieService::DeserializeJson(std::string_view json, int64_t nowSec) {
+  auto pos = json.find("\"cookies\"");
+  if (pos == std::string_view::npos) return 0;
+  size_t i = json.find('[', pos);
+  if (i == std::string_view::npos) return 0;
+  ++i;
+
+  size_t loaded = 0;
+  while (i < json.size()) {
+    SkipJsonWs(json, i);
+    if (i >= json.size() || json[i] == ']') break;
+    if (json[i] == ',') {
+      ++i;
+      continue;
+    }
+    if (json[i] != '{') break;
+    ++i;
+
+    Cookie c;
+    while (i < json.size()) {
+      SkipJsonWs(json, i);
+      if (i >= json.size() || json[i] == '}') {
+        if (i < json.size()) ++i;
+        break;
+      }
+      if (json[i] == ',') {
+        ++i;
+        continue;
+      }
+      std::string key;
+      if (!ParseJsonString(json, i, key)) break;
+      SkipJsonWs(json, i);
+      if (i >= json.size() || json[i] != ':') break;
+      ++i;
+
+      if (key == "name") ParseJsonString(json, i, c.name);
+      else if (key == "value") ParseJsonString(json, i, c.value);
+      else if (key == "host") ParseJsonString(json, i, c.host);
+      else if (key == "path") ParseJsonString(json, i, c.path);
+      else if (key == "partitionKey") ParseJsonString(json, i, c.partitionKey);
+      else if (key == "creationTime") ParseJsonInt64(json, i, c.creationTime);
+      else if (key == "lastAccessed") ParseJsonInt64(json, i, c.lastAccessed);
+      else if (key == "expiry") ParseJsonInt64(json, i, c.expiry);
+      else if (key == "isSession") ParseJsonBool(json, i, c.isSession);
+      else if (key == "isSecure") ParseJsonBool(json, i, c.isSecure);
+      else if (key == "isHttpOnly") ParseJsonBool(json, i, c.isHttpOnly);
+      else if (key == "isDomain") ParseJsonBool(json, i, c.isDomain);
+      else if (key == "sameSite") {
+        int64_t ss = 1;
+        if (ParseJsonInt64(json, i, ss) && ss >= 0 && ss <= 2) {
+          c.sameSite = static_cast<SameSite>(ss);
+        }
+      } else {
+        SkipJsonValue(json, i);
+      }
+    }
+
+    if (c.name.empty() || c.host.empty()) continue;
+    if (nowSec > 0 && c.IsExpired(nowSec)) continue;
+
+    // Заменяем существующую cookie с тем же (name, host, path, partitionKey)
+    auto it = std::find_if(mCookies.begin(), mCookies.end(), [&](const Cookie& ex) {
+      return ex.name == c.name && ex.host == c.host && ex.path == c.path &&
+             ex.partitionKey == c.partitionKey;
+    });
+    if (it != mCookies.end()) {
+      *it = std::move(c);
+    } else {
+      mCookies.push_back(std::move(c));
+    }
+    ++loaded;
+  }
+  return loaded;
+}
 
 void CookieService::EvictIfNeeded(std::string_view rawHost, int64_t nowSec) {
   PurgeExpired(nowSec);

@@ -15,9 +15,12 @@
  */
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "chrome/chrome.hpp"
@@ -106,6 +109,38 @@ class DevToolsServer {
 
   chrome::BrowserEngine& mEngine;
   PerformanceProfiler mProfiler;
+};
+
+// Сетевой TCP-сервер Firefox Remote Debugging Protocol (аналог nsIServerSocket +
+// devtools/shared/transport/socket-listener.js).
+class DevToolsTcpServer {
+ public:
+  explicit DevToolsTcpServer(DevToolsServer& server);
+  ~DevToolsTcpServer();
+
+  DevToolsTcpServer(const DevToolsTcpServer&) = delete;
+  DevToolsTcpServer& operator=(const DevToolsTcpServer&) = delete;
+
+  // Запуск прослушивания на bindHost:port (port=0 выбирает свободный эфемерный порт).
+  bool start(uint16_t port = 0, std::string_view bindHost = "127.0.0.1");
+  void stop();
+
+  bool running() const noexcept { return mRunning.load(); }
+  uint16_t port() const noexcept { return mPort; }
+  size_t handledRequests() const noexcept { return mHandledRequests.load(); }
+
+ private:
+  void AcceptLoop();
+  void ServeClient(int clientFd);
+
+  DevToolsServer& mServer;
+  std::mutex mServerMutex;
+  int mListenFd{-1};
+  uint16_t mPort{0};
+  std::atomic<bool> mStop{false};
+  std::atomic<bool> mRunning{false};
+  std::atomic<size_t> mHandledRequests{0};
+  std::thread mThread;
 };
 
 }  // namespace devtools

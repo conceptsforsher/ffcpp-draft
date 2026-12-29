@@ -15,11 +15,15 @@
  *   --dump-network              вывести журнал сетевых запросов Necko
  *   --version / --help          справка и версия
  */
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -30,21 +34,29 @@
 
 namespace {
 
+std::atomic<bool> gInterrupted{false};
+
+void OnSignalStop(int) {
+  gInterrupted.store(true);
+}
+
 void PrintUsage(const char* prog) {
   std::cout << "Usage: " << prog << " [options] [url]\n"
-            << "  --url <url>               Target URL (http, https, file, data, about)\n"
-            << "  --window-size <WxH>       Viewport size (default 1280x720)\n"
-            << "  --profile <dir>           Profile directory (prefs.js, sessionstore.json)\n"
-            << "  --user-pref <key=val>     Override libpref preference\n"
-            << "  --load-extension <dir>    Load unpacked WebExtension directory\n"
-            << "  --screenshot <path>       Save rendered PNG (.png) or PPM (.ppm)\n"
-            << "  --dump-dom                Print serialized DOM after scripts\n"
-            << "  --dump-a11y               Print W3C Accessibility Tree JSON\n"
-            << "  --eval-js <expr>          Evaluate JavaScript and print result\n"
-            << "  --rdp-command <json>      Execute DevTools RDP JSON request\n"
-            << "  --dump-console            Print console.log entries\n"
-            << "  --dump-network            Print Necko network request log\n"
-            << "  --version                 Print Firefox C++ engine version\n";
+            << "  --url <url>                   Target URL (http, https, file, data, about)\n"
+            << "  --window-size <WxH>           Viewport size (default 1280x720)\n"
+            << "  --profile <dir>               Profile directory (prefs/session/places/cookies)\n"
+            << "  --user-pref <key=val>         Override libpref preference\n"
+            << "  --load-extension <dir>        Load unpacked WebExtension directory\n"
+            << "  --screenshot <path>           Save rendered PNG (.png) or PPM (.ppm)\n"
+            << "  --download <path>             Download URL payload to file via DownloadManager\n"
+            << "  --dump-dom                    Print serialized DOM after scripts\n"
+            << "  --dump-a11y                   Print W3C Accessibility Tree JSON\n"
+            << "  --eval-js <expr>              Evaluate JavaScript and print result\n"
+            << "  --rdp-command <json>          Execute DevTools RDP JSON request\n"
+            << "  --remote-debugging-port <p>   Listen for Firefox RDP over TCP on 127.0.0.1:<p>\n"
+            << "  --dump-console                Print console.log entries\n"
+            << "  --dump-network                Print Necko network request log\n"
+            << "  --version                     Print Firefox C++ engine version\n";
 }
 
 bool ParseSize(std::string_view spec, int& w, int& h) {
@@ -82,6 +94,9 @@ int main(int argc, char** argv) {
   std::string evalScript;
   std::string profileDir;
   std::string rdpCommand;
+  std::string downloadPath;
+  int remoteDebugPort = -1;
+  int remoteDebugMaxRequests = 0;
   std::vector<std::string> userPrefs;
   std::vector<std::string> extensionDirs;
   bool dumpDom = false;
@@ -118,6 +133,12 @@ int main(int argc, char** argv) {
       evalScript = argv[++i];
     } else if (arg == "--rdp-command" && i + 1 < argc) {
       rdpCommand = argv[++i];
+    } else if (arg == "--remote-debugging-port" && i + 1 < argc) {
+      remoteDebugPort = std::atoi(argv[++i]);
+    } else if (arg == "--remote-debugging-max-requests" && i + 1 < argc) {
+      remoteDebugMaxRequests = std::atoi(argv[++i]);
+    } else if (arg == "--download" && i + 1 < argc) {
+      downloadPath = argv[++i];
     } else if (arg == "--dump-dom") {
       dumpDom = true;
     } else if (arg == "--dump-a11y") {
@@ -133,11 +154,9 @@ int main(int argc, char** argv) {
 
   chrome::BrowserEngine engine(width, height);
 
-  // Загрузка профиля prefs.js при наличии --profile
+  // Загрузка полного профиля (prefs.js, sessionstore.json, places.json, cookies.json)
   if (!profileDir.empty()) {
-    platform::EnsureDirectory(profileDir);
-    std::string prefsPath = platform::JoinPath(profileDir, "prefs.js");
-    engine.libpref().LoadPrefsFile(prefsPath);
+    engine.loadProfile(profileDir);
   }
   for (const auto& kv : userPrefs) {
     ApplyCliPref(engine.libpref(), kv);
@@ -175,7 +194,21 @@ int main(int argc, char** argv) {
     extMgr.attachToEngine(engine);
   }
 
-  auto* tab = engine.openTab("");
+  if (!downloadPath.empty()) {
+    auto dl = engine.downloadUrl(url, downloadPath);
+    if (dl.state != chrome::DownloadState::Completed) {
+      std::cerr << "Download failed: " << dl.error << "\n";
+      return 1;
+    }
+    std::cout << "Downloaded " << dl.bytesReceived << " bytes (" << dl.mimeType
+              << ") to " << dl.targetPath << "\n";
+    if (!profileDir.empty()) {
+      engine.saveProfile(profileDir);
+    }
+    return 0;
+  }
+
+  auto* tab = engine.tabs().empty() ? engine.openTab("") : engine.activeTab();
   auto nav = engine.navigate(url, tab);
   if (!nav.ok) {
     std::cerr << "Navigation failed: " << nav.error << "\n";
@@ -194,6 +227,26 @@ int main(int argc, char** argv) {
   if (!rdpCommand.empty()) {
     devtools::DevToolsServer rdp(engine);
     std::cout << rdp.handleJsonPacket(rdpCommand) << "\n";
+  }
+
+  if (remoteDebugPort >= 0) {
+    devtools::DevToolsServer rdp(engine);
+    devtools::DevToolsTcpServer tcp(rdp);
+    if (!tcp.start(static_cast<uint16_t>(remoteDebugPort))) {
+      std::cerr << "Failed to start DevTools TCP server on port " << remoteDebugPort << "\n";
+      return 1;
+    }
+    std::cout << "DevTools listening on tcp://127.0.0.1:" << tcp.port() << std::endl;
+    std::signal(SIGINT, OnSignalStop);
+    std::signal(SIGTERM, OnSignalStop);
+    while (!gInterrupted.load()) {
+      if (remoteDebugMaxRequests > 0 &&
+          static_cast<int>(tcp.handledRequests()) >= remoteDebugMaxRequests) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    tcp.stop();
   }
 
   if (!screenshotPath.empty()) {
@@ -229,10 +282,7 @@ int main(int argc, char** argv) {
   }
 
   if (!profileDir.empty()) {
-    platform::WriteFileAtomic(platform::JoinPath(profileDir, "prefs.js"),
-                              engine.libpref().SerializeUserPrefs());
-    platform::WriteFileAtomic(platform::JoinPath(profileDir, "sessionstore.json"),
-                              engine.saveSessionJson());
+    engine.saveProfile(profileDir);
   }
 
   return 0;

@@ -126,6 +126,11 @@ class CookieService {
 
   void ClearAll();
   size_t Count() const noexcept { return mCookies.size(); }
+  const std::vector<Cookie>& AllCookies() const noexcept { return mCookies; }
+
+  // Персистентная сериализация/загрузка хранилища cookies в JSON (аналог cookies.sqlite профиля).
+  std::string SerializeJson(bool includeSession = false) const;
+  size_t DeserializeJson(std::string_view json, int64_t nowSec = 0);
 
  private:
   void EvictIfNeeded(std::string_view rawHost, int64_t nowSec);

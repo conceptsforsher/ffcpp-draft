@@ -8,7 +8,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace devtools {
 
@@ -170,6 +177,9 @@ void DevToolsServer::profileTabRender(chrome::BrowserTab& tab) {
 }
 
 std::string DevToolsServer::HandleRoot(const std::string& type) {
+  if (type == "getRoot") {
+    return R"({"from":"root","inspector":"inspector","console":"console","network":"network","storage":"storage","profiler":"profiler"})";
+  }
   if (type == "getDeviceDescription") {
     return R"({"from":"root","value":{"apptype":"firefox","brandName":"Firefox C++","version":"130.0","platform":"Linux x86_64"}})";
   }
@@ -354,6 +364,140 @@ std::string DevToolsServer::handleFramedPacket(std::string_view framedRequest) {
     return FrameRdpPacket(R"({"error":"malformedFrame"})");
   }
   return FrameRdpPacket(handleJsonPacket(json));
+}
+
+//-----------------------------------------------------------------------------
+// DevToolsTcpServer — реальный POSIX TCP-транспорт для Firefox RDP
+//-----------------------------------------------------------------------------
+
+namespace {
+
+bool SendAllTcp(int fd, std::string_view data) {
+  size_t sent = 0;
+  while (sent < data.size()) {
+    ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+    if (n <= 0) return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+}  // namespace
+
+DevToolsTcpServer::DevToolsTcpServer(DevToolsServer& server) : mServer(server) {}
+
+DevToolsTcpServer::~DevToolsTcpServer() {
+  stop();
+}
+
+bool DevToolsTcpServer::start(uint16_t port, std::string_view bindHost) {
+  if (mRunning.load()) return true;
+  mStop.store(false);
+
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+
+  int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  std::string hostStr(bindHost);
+  if (hostStr.empty() || hostStr == "0.0.0.0") {
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  } else if (::inet_pton(AF_INET, hostStr.c_str(), &addr.sin_addr) != 1) {
+    ::close(fd);
+    return false;
+  }
+
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return false;
+  }
+  if (::listen(fd, 8) != 0) {
+    ::close(fd);
+    return false;
+  }
+
+  sockaddr_in bound{};
+  socklen_t boundLen = sizeof(bound);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
+    mPort = ntohs(bound.sin_port);
+  } else {
+    mPort = port;
+  }
+
+  mListenFd = fd;
+  mRunning.store(true);
+  mThread = std::thread([this]() { AcceptLoop(); });
+  return true;
+}
+
+void DevToolsTcpServer::stop() {
+  mStop.store(true);
+  if (mThread.joinable()) {
+    mThread.join();
+  }
+  if (mListenFd >= 0) {
+    ::close(mListenFd);
+    mListenFd = -1;
+  }
+  mRunning.store(false);
+}
+
+void DevToolsTcpServer::AcceptLoop() {
+  while (!mStop.load()) {
+    pollfd pfd{};
+    pfd.fd = mListenFd;
+    pfd.events = POLLIN;
+    int rc = ::poll(&pfd, 1, 25);
+    if (rc <= 0) continue;
+    if ((pfd.revents & POLLIN) == 0) continue;
+
+    sockaddr_in peer{};
+    socklen_t peerLen = sizeof(peer);
+    int clientFd = ::accept(mListenFd, reinterpret_cast<sockaddr*>(&peer), &peerLen);
+    if (clientFd < 0) continue;
+    ServeClient(clientFd);
+    ::close(clientFd);
+  }
+}
+
+void DevToolsTcpServer::ServeClient(int clientFd) {
+  // Стандартное приветствие Firefox Remote Debugging Protocol
+  const std::string greeting = FrameRdpPacket(
+      R"({"from":"root","applicationType":"browser","testConnectionPrefix":"server0.conn0.","traits":{"sources":true,"networkMonitor":true,"storageInspector":true,"profiler":true}})");
+  if (!SendAllTcp(clientFd, greeting)) return;
+
+  std::string buffer;
+  char chunk[4096];
+  while (!mStop.load()) {
+    pollfd pfd{};
+    pfd.fd = clientFd;
+    pfd.events = POLLIN;
+    int rc = ::poll(&pfd, 1, 25);
+    if (rc == 0) continue;
+    if (rc < 0) break;
+
+    ssize_t n = ::recv(clientFd, chunk, sizeof(chunk), 0);
+    if (n <= 0) break;
+    buffer.append(chunk, static_cast<size_t>(n));
+    if (buffer.size() > 2 * 1024 * 1024) break;
+
+    std::string reqJson;
+    size_t consumed = 0;
+    while (UnframeRdpPacket(buffer, reqJson, &consumed)) {
+      buffer.erase(0, consumed);
+      std::string respJson;
+      {
+        std::lock_guard<std::mutex> lock(mServerMutex);
+        respJson = mServer.handleJsonPacket(reqJson);
+      }
+      mHandledRequests.fetch_add(1);
+      if (!SendAllTcp(clientFd, FrameRdpPacket(respJson))) return;
+    }
+  }
 }
 
 }  // namespace devtools

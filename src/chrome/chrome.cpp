@@ -13,6 +13,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "platform/io/path_utils.hpp"
 #include "webrender/image_decoder.hpp"
 
 namespace chrome {
@@ -156,6 +157,231 @@ std::vector<UrlbarSuggestion> PlacesDatabase::autocomplete(
             });
   if (out.size() > limit) out.resize(limit);
   return out;
+}
+
+std::string PlacesDatabase::saveJson() const {
+  js::Runtime rt;
+  js::JsObject* root = rt.newObject();
+  root->defineData("version", js::Value::Number(1));
+  root->defineData("nextBookmarkId", js::Value::Number(static_cast<double>(mNextBookmarkId)));
+
+  std::vector<js::Value> bmVals;
+  bmVals.reserve(mBookmarks.size());
+  for (const auto& b : mBookmarks) {
+    js::JsObject* o = rt.newObject();
+    o->defineData("id", js::Value::Number(static_cast<double>(b.id)));
+    o->defineData("title", js::Value::String(b.title));
+    o->defineData("url", js::Value::String(b.url));
+    o->defineData("folder", js::Value::String(b.folder));
+    o->defineData("createdAtSec", js::Value::Number(static_cast<double>(b.createdAtSec)));
+    std::vector<js::Value> tagVals;
+    for (const auto& t : b.tags) tagVals.push_back(js::Value::String(t));
+    o->defineData("tags", js::Value::Object(rt.newArray(std::move(tagVals))));
+    bmVals.push_back(js::Value::Object(o));
+  }
+  root->defineData("bookmarks", js::Value::Object(rt.newArray(std::move(bmVals))));
+
+  std::vector<js::Value> histVals;
+  histVals.reserve(mHistory.size());
+  for (const auto& [_, h] : mHistory) {
+    js::JsObject* o = rt.newObject();
+    o->defineData("url", js::Value::String(h.url));
+    o->defineData("title", js::Value::String(h.title));
+    o->defineData("visitCount", js::Value::Number(static_cast<double>(h.visitCount)));
+    o->defineData("lastVisitSec", js::Value::Number(static_cast<double>(h.lastVisitSec)));
+    o->defineData("frecency", js::Value::Number(h.frecency));
+    histVals.push_back(js::Value::Object(o));
+  }
+  root->defineData("history", js::Value::Object(rt.newArray(std::move(histVals))));
+  return js::JsonStringify(rt, js::Value::Object(root), 2);
+}
+
+bool PlacesDatabase::loadJson(std::string_view json) {
+  js::Runtime rt;
+  try {
+    js::Value rootVal = js::JsonParse(rt, json);
+    if (!rootVal.isObject() || !rootVal.objVal) return false;
+
+    mBookmarks.clear();
+    mHistory.clear();
+    uint64_t maxId = 0;
+
+    js::Value bmArr = rootVal.objVal->get("bookmarks", &rt, rootVal.objVal);
+    if (bmArr.isObject() && bmArr.objVal &&
+        bmArr.objVal->kind() == js::ObjectKind::Array) {
+      for (const auto& bv : bmArr.objVal->elements) {
+        if (!bv.isObject() || !bv.objVal) continue;
+        BookmarkEntry b;
+        b.id = static_cast<uint64_t>(std::max(0.0, bv.objVal->get("id", &rt, bv.objVal).toNumber()));
+        if (b.id == 0) b.id = ++maxId;
+        if (b.id > maxId) maxId = b.id;
+        b.title = bv.objVal->get("title", &rt, bv.objVal).toString();
+        b.url = bv.objVal->get("url", &rt, bv.objVal).toString();
+        b.folder = bv.objVal->get("folder", &rt, bv.objVal).toString();
+        b.createdAtSec = static_cast<int64_t>(bv.objVal->get("createdAtSec", &rt, bv.objVal).toNumber());
+        js::Value tagsVal = bv.objVal->get("tags", &rt, bv.objVal);
+        if (tagsVal.isObject() && tagsVal.objVal &&
+            tagsVal.objVal->kind() == js::ObjectKind::Array) {
+          for (const auto& tv : tagsVal.objVal->elements) {
+            b.tags.push_back(tv.toString());
+          }
+        }
+        if (!b.url.empty()) mBookmarks.push_back(std::move(b));
+      }
+    }
+
+    js::Value nextIdVal = rootVal.objVal->get("nextBookmarkId", &rt, rootVal.objVal);
+    uint64_t savedNext = nextIdVal.isNumber() ? static_cast<uint64_t>(std::max(1.0, nextIdVal.numVal)) : 1ULL;
+    mNextBookmarkId = std::max(savedNext, maxId + 1);
+
+    js::Value histArr = rootVal.objVal->get("history", &rt, rootVal.objVal);
+    if (histArr.isObject() && histArr.objVal &&
+        histArr.objVal->kind() == js::ObjectKind::Array) {
+      for (const auto& hv : histArr.objVal->elements) {
+        if (!hv.isObject() || !hv.objVal) continue;
+        HistoryEntry h;
+        h.url = hv.objVal->get("url", &rt, hv.objVal).toString();
+        if (h.url.empty()) continue;
+        h.title = hv.objVal->get("title", &rt, hv.objVal).toString();
+        h.visitCount = hv.objVal->get("visitCount", &rt, hv.objVal).toUint32();
+        h.lastVisitSec = static_cast<int64_t>(hv.objVal->get("lastVisitSec", &rt, hv.objVal).toNumber());
+        h.frecency = hv.objVal->get("frecency", &rt, hv.objVal).toNumber();
+        mHistory[h.url] = std::move(h);
+      }
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+//-----------------------------------------------------------------------------
+// DownloadManager
+//-----------------------------------------------------------------------------
+
+DownloadItem DownloadManager::download(std::string_view rawUrl,
+                                       const std::string& targetPath,
+                                       network::http::HttpClient& client,
+                                       network::cookie::CookieService& cookies,
+                                       const TrackingProtection* tracking) {
+  DownloadItem item;
+  item.id = mNextId++;
+  item.url.assign(rawUrl);
+  item.finalUrl = item.url;
+  item.targetPath = targetPath;
+
+  if (tracking && tracking->shouldBlock(rawUrl)) {
+    item.state = DownloadState::Cancelled;
+    item.error = "Blocked by Tracking Protection";
+    mItems.push_back(item);
+    return item;
+  }
+
+  std::string payload;
+  if (rawUrl.rfind("data:", 0) == 0) {
+    network::url::DataUrlResult parsed;
+    if (!network::url::ParseDataUrl(rawUrl, parsed)) {
+      item.state = DownloadState::Failed;
+      item.error = "Malformed data: URL";
+      mItems.push_back(item);
+      return item;
+    }
+    payload.assign(reinterpret_cast<const char*>(parsed.payload.data()),
+                   parsed.payload.size());
+    item.httpStatus = 200;
+    item.mimeType = parsed.mediaType.empty() ? "application/octet-stream" : parsed.mediaType;
+  } else if (rawUrl.rfind("file://", 0) == 0) {
+    std::string srcPath(rawUrl.substr(7));
+    if (!platform::ReadFileToString(srcPath, payload)) {
+      item.state = DownloadState::Failed;
+      item.error = "Unable to read source file: " + srcPath;
+      mItems.push_back(item);
+      return item;
+    }
+    item.httpStatus = 200;
+    item.mimeType = network::mime::SniffMimeType(
+        payload, network::mime::GuessMimeTypeFromExtension(srcPath));
+  } else if (rawUrl.rfind("http://", 0) == 0 || rawUrl.rfind("https://", 0) == 0) {
+    int64_t nowSec = NowEpochSec();
+    bool isHttps = rawUrl.rfind("https://", 0) == 0;
+    std::string host = ExtractHost(rawUrl);
+    std::string path = ExtractPath(rawUrl);
+    std::vector<std::pair<std::string, std::string>> extraHeaders;
+    std::string cookieHdr =
+        cookies.GetCookieHeader(host, path, isHttps, true, true, nowSec, true);
+    if (!cookieHdr.empty()) {
+      extraHeaders.emplace_back("Cookie", cookieHdr);
+    }
+    auto resp = client.Get(rawUrl, extraHeaders);
+    item.httpStatus = resp.statusCode;
+    if (!resp.finalUrl.empty()) item.finalUrl = resp.finalUrl;
+    if (!resp.ok || resp.statusCode >= 400) {
+      item.state = DownloadState::Failed;
+      item.error = resp.error.empty()
+                       ? ("HTTP status " + std::to_string(resp.statusCode))
+                       : resp.error;
+      mItems.push_back(item);
+      return item;
+    }
+    for (const auto& entry : resp.head.Headers().Entries()) {
+      if (ToLowerAscii(entry.name) == "set-cookie") {
+        std::istringstream iss(entry.value);
+        std::string line;
+        while (std::getline(iss, line)) {
+          if (!line.empty()) {
+            cookies.SetCookieFromHeader(host, path, isHttps, line, nowSec);
+          }
+        }
+      }
+    }
+    payload = std::move(resp.body);
+    std::string hintMime = resp.head.ContentType();
+    item.mimeType = hintMime.empty()
+                        ? network::mime::SniffMimeType(payload, "")
+                        : ToLowerAscii(hintMime);
+  } else {
+    item.state = DownloadState::Failed;
+    item.error = "Unsupported download URL scheme";
+    mItems.push_back(item);
+    return item;
+  }
+
+  if (!platform::WriteFileAtomic(targetPath, payload)) {
+    item.state = DownloadState::Failed;
+    item.error = "Failed to write target file: " + targetPath;
+    mItems.push_back(item);
+    return item;
+  }
+
+  item.bytesReceived = payload.size();
+  item.state = DownloadState::Completed;
+  mItems.push_back(item);
+  return item;
+}
+
+std::optional<DownloadItem> DownloadManager::findById(uint64_t id) const {
+  for (const auto& it : mItems) {
+    if (it.id == id) return it;
+  }
+  return std::nullopt;
+}
+
+bool DownloadManager::removeDownload(uint64_t id) {
+  auto before = mItems.size();
+  mItems.erase(
+      std::remove_if(mItems.begin(), mItems.end(),
+                     [id](const DownloadItem& d) { return d.id == id; }),
+      mItems.end());
+  return mItems.size() != before;
+}
+
+void DownloadManager::clearCompleted() {
+  mItems.erase(
+      std::remove_if(mItems.begin(), mItems.end(),
+                     [](const DownloadItem& d) {
+                       return d.state == DownloadState::Completed;
+                     }),
+      mItems.end());
 }
 
 //-----------------------------------------------------------------------------
@@ -1280,6 +1506,73 @@ bool BrowserEngine::restoreSessionJson(std::string_view json) {
   } catch (...) {
     return false;
   }
+}
+
+bool BrowserEngine::loadProfile(const std::string& profileDir) {
+  if (profileDir.empty()) return false;
+  if (!platform::EnsureDirectory(profileDir)) return false;
+
+  bool loadedAny = false;
+  // 1. Настройки libpref (prefs.js)
+  if (mLibPref.LoadPrefsFile(platform::JoinPath(profileDir, "prefs.js"))) {
+    loadedAny = true;
+  }
+  // 2. Закладки и история (places.json)
+  std::string placesJson;
+  if (platform::ReadFileToString(platform::JoinPath(profileDir, "places.json"),
+                                 placesJson) &&
+      mPlaces.loadJson(placesJson)) {
+    loadedAny = true;
+  }
+  // 3. Персистентные cookies (cookies.json)
+  std::string cookiesJson;
+  if (platform::ReadFileToString(platform::JoinPath(profileDir, "cookies.json"),
+                                 cookiesJson)) {
+    mCookies.DeserializeJson(cookiesJson, NowEpochSec());
+    loadedAny = true;
+  }
+  // 4. Восстановление открытых вкладок (sessionstore.json)
+  std::string sessionJson;
+  if (platform::ReadFileToString(platform::JoinPath(profileDir, "sessionstore.json"),
+                                 sessionJson) &&
+      restoreSessionJson(sessionJson)) {
+    loadedAny = true;
+  }
+  return loadedAny;
+}
+
+bool BrowserEngine::saveProfile(const std::string& profileDir) const {
+  if (profileDir.empty()) return false;
+  if (!platform::EnsureDirectory(profileDir)) return false;
+
+  bool ok = true;
+  if (!platform::WriteFileAtomic(platform::JoinPath(profileDir, "prefs.js"),
+                                 mLibPref.SerializeUserPrefs())) {
+    ok = false;
+  }
+  if (!platform::WriteFileAtomic(platform::JoinPath(profileDir, "sessionstore.json"),
+                                 saveSessionJson())) {
+    ok = false;
+  }
+  if (!platform::WriteFileAtomic(platform::JoinPath(profileDir, "places.json"),
+                                 mPlaces.saveJson())) {
+    ok = false;
+  }
+  if (!platform::WriteFileAtomic(platform::JoinPath(profileDir, "cookies.json"),
+                                 mCookies.SerializeJson(false))) {
+    ok = false;
+  }
+  return ok;
+}
+
+DownloadItem BrowserEngine::downloadUrl(std::string_view url,
+                                        const std::string& targetPath) {
+  auto item = mDownloads.download(
+      url, targetPath, mHttpClient, mCookies,
+      isTrackingProtectionEnabled() ? &mTracking : nullptr);
+  mNetworkLog.push_back({"GET", item.finalUrl, item.httpStatus, item.bytesReceived,
+                         false, item.state == DownloadState::Cancelled, 0.0});
+  return item;
 }
 
 //-----------------------------------------------------------------------------

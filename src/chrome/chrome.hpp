@@ -90,6 +90,10 @@ class PlacesDatabase {
   std::vector<UrlbarSuggestion> autocomplete(std::string_view query,
                                              size_t limit = 8) const;
 
+  // Персистентная сериализация/загрузка закладок и истории в JSON (places.json).
+  std::string saveJson() const;
+  bool loadJson(std::string_view json);
+
  private:
   uint64_t mNextBookmarkId{1};
   std::vector<BookmarkEntry> mBookmarks;
@@ -132,6 +136,46 @@ struct NetworkLogEntry {
   bool fromCache{false};
   bool blockedByTracker{false};
   double durationMs{0.0};
+};
+
+//-----------------------------------------------------------------------------
+// DownloadManager (аналог toolkit/components/downloads/ в Mozilla Firefox)
+//-----------------------------------------------------------------------------
+
+enum class DownloadState : uint8_t {
+  InProgress = 0,
+  Completed,
+  Failed,
+  Cancelled,
+};
+
+struct DownloadItem {
+  uint64_t id{0};
+  std::string url;
+  std::string finalUrl;
+  std::string targetPath;
+  std::string mimeType;
+  uint16_t httpStatus{0};
+  size_t bytesReceived{0};
+  DownloadState state{DownloadState::InProgress};
+  std::string error;
+};
+
+class DownloadManager {
+ public:
+  DownloadItem download(std::string_view url, const std::string& targetPath,
+                        network::http::HttpClient& client,
+                        network::cookie::CookieService& cookies,
+                        const TrackingProtection* tracking = nullptr);
+
+  const std::vector<DownloadItem>& downloads() const noexcept { return mItems; }
+  std::optional<DownloadItem> findById(uint64_t id) const;
+  bool removeDownload(uint64_t id);
+  void clearCompleted();
+
+ private:
+  uint64_t mNextId{1};
+  std::vector<DownloadItem> mItems;
 };
 
 //-----------------------------------------------------------------------------
@@ -242,6 +286,13 @@ class BrowserEngine {
   std::string saveSessionJson() const;
   bool restoreSessionJson(std::string_view json);
 
+  // Полная персистентность профиля (prefs.js, sessionstore.json, places.json, cookies.json).
+  bool loadProfile(const std::string& profileDir);
+  bool saveProfile(const std::string& profileDir) const;
+
+  // Загрузка файла по URL (http/https/data/file) через DownloadManager.
+  DownloadItem downloadUrl(std::string_view url, const std::string& targetPath);
+
   // Генератор встроенных страниц about:*.
   std::string renderAboutPage(std::string_view aboutUrl) const;
 
@@ -252,6 +303,8 @@ class BrowserEngine {
   PermissionManager& permissions() noexcept { return mPermissions; }
   network::cookie::CookieService& cookies() noexcept { return mCookies; }
   network::cache::HttpCacheStorage& httpCache() noexcept { return mHttpCache; }
+  DownloadManager& downloads() noexcept { return mDownloads; }
+  const DownloadManager& downloads() const noexcept { return mDownloads; }
   const std::vector<NetworkLogEntry>& networkLog() const noexcept { return mNetworkLog; }
   std::unordered_map<std::string, std::string>& preferences() noexcept { return mPrefs; }
   platform::Preferences& libpref() noexcept { return mLibPref; }
@@ -293,6 +346,7 @@ class BrowserEngine {
   network::cookie::CookieService mCookies;
   network::cache::HttpCacheStorage mHttpCache;
   network::http::HttpClient mHttpClient;
+  DownloadManager mDownloads;
   std::vector<NetworkLogEntry> mNetworkLog;
   std::unordered_map<std::string, std::string> mPrefs;
   platform::Preferences mLibPref;

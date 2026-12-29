@@ -8,12 +8,15 @@
  *      Places/AwesomeBar, Tracking Protection, SessionStore и BrowserChromeWindow!
  */
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "chrome/chrome.hpp"
+#include "platform/io/path_utils.hpp"
 #include "security/webcrypto.hpp"
 #include "webrender/swgl.hpp"
 #include "network/http/http_client.hpp"
@@ -343,12 +346,107 @@ void TestStandardUrlMimeImageAndTextDocuments() {
   eng.libpref().SetBool("javascript.enabled", true);
 }
 
+void TestProfilePersistenceAndDownloads() {
+  namespace fs = std::filesystem;
+  const std::string profDir =
+      (fs::temp_directory_path() / "ffcpp_profile_persist_test").string();
+  std::error_code ec;
+  fs::remove_all(profDir, ec);
+
+  // 1. Сохраняем полный профиль: prefs.js + sessionstore.json + places.json + cookies.json
+  {
+    chrome::BrowserEngine eng(640, 480);
+    eng.libpref().SetString("general.useragent.override", "FirefoxCPP/130");
+    eng.libpref().SetInt("browser.tabs.max", 42);
+    eng.places().addBookmark("Mozilla", "https://www.mozilla.org/", "Bookmarks Toolbar",
+                             {"browser", "oss"});
+    eng.places().recordVisit("https://developer.mozilla.org/", "MDN Web Docs", 1700000000, true);
+    int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+    eng.cookies().SetCookieFromHeader(
+        "example.org", "/", true,
+        "sid=persist123; Path=/; Max-Age=86400; Secure; HttpOnly", nowSec);
+    eng.cookies().SetCookieFromHeader(
+        "example.org", "/", true, "temp_sess=volatile; Path=/", nowSec);
+    eng.openTab("about:version");
+    eng.openTab("about:config");
+    EXPECT_TRUE(eng.saveProfile(profDir));
+  }
+
+  // 2. Загружаем профиль в чистый BrowserEngine и проверяем все 4 хранилища
+  {
+    chrome::BrowserEngine restored(640, 480);
+    EXPECT_TRUE(restored.loadProfile(profDir));
+
+    std::string ua;
+    int32_t maxTabs = 0;
+    EXPECT_TRUE(restored.libpref().TryGetString("general.useragent.override", ua));
+    EXPECT_EQ(ua, "FirefoxCPP/130");
+    EXPECT_TRUE(restored.libpref().TryGetInt("browser.tabs.max", maxTabs));
+    EXPECT_EQ(maxTabs, 42);
+
+    EXPECT_EQ(restored.places().allBookmarks().size(), size_t{1});
+    EXPECT_EQ(restored.places().allBookmarks()[0].title, "Mozilla");
+    EXPECT_EQ(restored.places().allBookmarks()[0].tags.size(), size_t{2});
+    EXPECT_TRUE(restored.places().history().find("https://developer.mozilla.org/") !=
+                restored.places().history().end());
+
+    // Персистентная cookie восстановлена, сессионная — отброшена!
+    int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+    std::string hdr = restored.cookies().GetCookieHeader(
+        "example.org", "/", true, true, true, nowSec, true);
+    EXPECT_EQ(hdr, "sid=persist123");
+
+    EXPECT_EQ(restored.tabs().size(), size_t{2});
+    EXPECT_EQ(restored.tabs()[0]->url(), "about:version");
+    EXPECT_EQ(restored.tabs()[1]->url(), "about:config");
+  }
+
+  // 3. DownloadManager поверх локального HTTP-сервера + data: URI + блокировка трекера
+  network::http::LocalHttpServer server;
+  using HV = network::http::HttpHeaderArray::HeaderVariety;
+  const std::string payload("FFCPP-BINARY-ARCHIVE-1234567890\x01\x02\x03", 34);
+  server.RegisterRoute("GET", "/archive.bin", [&](const network::http::HttpServerRequest&) {
+    network::http::HttpServerResponse r;
+    (void)r.headers.SetHeader("Content-Type", "application/octet-stream", false, HV::eVarietyResponse);
+    r.body = payload;
+    return r;
+  });
+  EXPECT_TRUE(server.Start());
+
+  chrome::BrowserEngine dlEng(640, 480);
+  const std::string binDest = platform::JoinPath(profDir, "archive.bin");
+  auto dl1 = dlEng.downloadUrl(server.BaseUrl() + "/archive.bin", binDest);
+  EXPECT_EQ(static_cast<int>(dl1.state), static_cast<int>(chrome::DownloadState::Completed));
+  EXPECT_EQ(dl1.httpStatus, uint16_t{200});
+  EXPECT_EQ(dl1.mimeType, "application/octet-stream");
+  EXPECT_EQ(dl1.bytesReceived, payload.size());
+  std::string diskBytes;
+  EXPECT_TRUE(platform::ReadFileToString(binDest, diskBytes));
+  EXPECT_EQ(diskBytes, payload);
+
+  const std::string dataDest = platform::JoinPath(profDir, "hello.txt");
+  auto dl2 = dlEng.downloadUrl("data:text/plain,FirefoxDownloadOK", dataDest);
+  EXPECT_EQ(static_cast<int>(dl2.state), static_cast<int>(chrome::DownloadState::Completed));
+  std::string txtBytes;
+  EXPECT_TRUE(platform::ReadFileToString(dataDest, txtBytes));
+  EXPECT_EQ(txtBytes, "FirefoxDownloadOK");
+
+  auto dlBlocked = dlEng.downloadUrl("https://doubleclick.net/tracker.bin",
+                                     platform::JoinPath(profDir, "blocked.bin"));
+  EXPECT_EQ(static_cast<int>(dlBlocked.state), static_cast<int>(chrome::DownloadState::Cancelled));
+  EXPECT_EQ(dlEng.downloads().downloads().size(), size_t{3});
+
+  server.Stop();
+  fs::remove_all(profDir, ec);
+}
+
 }  // namespace
 
 int main() {
   TestFullEndToEndHttpBrowser();
   TestChromeSubsystems();
   TestStandardUrlMimeImageAndTextDocuments();
+  TestProfilePersistenceAndDownloads();
 
   std::cout << "[browser_e2e_test] Passed: " << gPassed << ", Failed: " << gFailed
             << "\n";
