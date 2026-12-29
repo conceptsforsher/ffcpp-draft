@@ -298,7 +298,9 @@ std::vector<SyncRecord> SyncEngine::CollectLocalRecords(
     p << "{\"title\":\"" << EscapeJson(bm.title)
       << "\",\"url\":\"" << EscapeJson(bm.url)
       << "\",\"folder\":\"" << EscapeJson(bm.folder) << "\"}";
-    out.push_back({id, "bookmarks", tsFor("bookmarks", id, bm.createdAtSec), false, p.str()});
+    auto it = mLocalTimestamps.find("bookmarks:" + id);
+    int64_t ts = (it != mLocalTimestamps.end()) ? it->second : nowSec;
+    out.push_back({id, "bookmarks", ts, false, p.str()});
   }
 
   // 2. История визитов (PlacesDatabase)
@@ -312,15 +314,19 @@ std::vector<SyncRecord> SyncEngine::CollectLocalRecords(
     out.push_back({id, "history", tsFor("history", id, h.lastVisitSec), false, p.str()});
   }
 
-  // 3. Пароли (PasswordManager)
+  // 3. Пароли (PasswordManager) — учитываем локальное обновление lastUsedAtSec
   for (const auto& lg : engine.passwords().allLogins()) {
     std::string id = StableRecordId("pwd", lg.origin + "|" + lg.username);
     std::ostringstream p;
     p << "{\"origin\":\"" << EscapeJson(lg.origin)
       << "\",\"username\":\"" << EscapeJson(lg.username)
       << "\",\"password\":\"" << EscapeJson(lg.password) << "\"}";
-    int64_t ts = std::max(lg.createdAtSec, lg.lastUsedAtSec);
-    out.push_back({id, "passwords", tsFor("passwords", id, ts), false, p.str()});
+    int64_t entryTs = std::max(lg.createdAtSec, lg.lastUsedAtSec);
+    auto it = mLocalTimestamps.find("passwords:" + id);
+    int64_t ts = (it != mLocalTimestamps.end())
+                     ? std::max(it->second, entryTs)
+                     : (entryTs > 0 ? entryTs : nowSec);
+    out.push_back({id, "passwords", ts, false, p.str()});
   }
 
   // 4. Пользовательские настройки (prefs)
@@ -481,6 +487,7 @@ SyncReport SyncEngine::syncWithServer(BrowserEngine& engine,
     if (rit == remoteTs.end() || rec.modifiedSec > rit->second) {
       if (auto env = EncryptSyncRecord(mKeys, rec)) {
         if (server.putEnvelope(*env)) {
+          mLocalTimestamps[k] = rec.modifiedSec;
           rep.uploaded++;
         }
       }
@@ -546,6 +553,7 @@ SyncReport SyncEngine::syncOverHttp(BrowserEngine& engine,
       auto rit = remoteTs.find(k);
       if (rit == remoteTs.end() || rec.modifiedSec > rit->second) {
         if (auto env = EncryptSyncRecord(mKeys, rec)) {
+          mLocalTimestamps[k] = rec.modifiedSec;
           batch.push_back(std::move(*env));
         }
       }
