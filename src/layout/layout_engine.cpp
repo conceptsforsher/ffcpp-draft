@@ -18,6 +18,7 @@ namespace layout {
 
 namespace {
 
+using style::values::specified::AlignContent;
 using style::values::specified::AlignItems;
 using style::values::specified::BoxSizing;
 using style::values::specified::Display;
@@ -271,6 +272,36 @@ std::unique_ptr<LayoutBox> PresShell::BuildFrameTree(
 
   FillBoxEdges(*box);
 
+  // Вычисляем маркер списка для display: list-item (<ul> / <ol> / <li>)
+  if (el.computedStyle.display == Display::ListItem &&
+      el.computedStyle.list_style_type != "none") {
+    const std::string& lst = el.computedStyle.list_style_type;
+    bool ordered = (lst == "decimal");
+    if (!ordered && el.parentElement() && el.parentElement()->localName() == "ol" &&
+        (lst.empty() || lst == "disc")) {
+      ordered = true;
+    }
+    if (ordered) {
+      int idx = 1;
+      if (el.parentElement()) {
+        for (const auto& sib : el.parentElement()->childNodes()) {
+          if (sib.get() == &el) break;
+          if (sib->nodeType() == dom::NodeType::Element &&
+              static_cast<const dom::Element*>(sib.get())->localName() == "li") {
+            ++idx;
+          }
+        }
+      }
+      box->listMarker = std::to_string(idx) + ".";
+    } else if (lst == "circle") {
+      box->listMarker = "o";
+    } else if (lst == "square") {
+      box->listMarker = "#";
+    } else {
+      box->listMarker = "*";
+    }
+  }
+
   for (const auto& ch : el.childNodes()) {
     auto childBox = BuildFrameTree(*ch, box->style);
     if (childBox) box->children.push_back(std::move(childBox));
@@ -456,48 +487,6 @@ void PresShell::LayoutBlock(LayoutBox& box, float containingW,
     } else if (!hasW && hasH && natW > 0.0f && natH > 0.0f) {
       w = h * (natW / natH);
     }
-    box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
-                      originY + box.margin.top + box.border.top + box.padding.top,
-                      w, h};
-    return;
-  }
-
-  if (box.kind == BoxKind::HorizontalRule) {
-    float w = !s.width.is_auto
-                  ? ResolveSpecifiedWidth(box, containingW, mViewportW, mViewportH)
-                  : std::max(0.0f, containingW - box.margin.left - box.margin.right);
-    float h = !s.height.is_auto
-                  ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
-                  : 2.0f;
-    box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
-                      originY + box.margin.top + box.border.top + box.padding.top,
-                      w, h};
-    return;
-  }
-
-  if (box.kind == BoxKind::FormControl) {
-    auto* el = static_cast<dom::Element*>(box.node);
-    const std::string& tag = el->localName();
-    std::string type = el->getAttribute("type");
-    for (auto& c : type) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    float defW = 160.0f;
-    float defH = 26.0f;
-    if (tag == "textarea") {
-      defW = 240.0f;
-      defH = 64.0f;
-    } else if (type == "checkbox" || type == "radio") {
-      defW = 16.0f;
-      defH = 16.0f;
-    } else if (type == "hidden") {
-      defW = 0.0f;
-      defH = 0.0f;
-    }
-    float w = !s.width.is_auto
-                  ? ResolveSpecifiedWidth(box, containingW, mViewportW, mViewportH)
-                  : defW;
-    float h = !s.height.is_auto
-                  ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
-                  : defH;
     box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
                       originY + box.margin.top + box.border.top + box.padding.top,
                       w, h};
@@ -725,20 +714,32 @@ void PresShell::LayoutFlex(LayoutBox& box, float containingW, float containingH,
       lineSum += infos[i].baseMain;
     }
     if (!curLine.empty()) lines.push_back(std::move(curLine));
+    if (s.flex_wrap == FlexWrap::WrapReverse) {
+      std::reverse(lines.begin(), lines.end());
+    }
   }
+
+  // Определяем заданный поперечный размер контейнера (W3C CSS Flexbox §9.4)
+  bool hasDefiniteCross = isRow ? !s.height.is_auto : true;
+  float definiteCross =
+      isRow ? (!s.height.is_auto
+                   ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
+                   : 0.0f)
+            : box.contentBox.width;
 
   float crossCursor = isRow ? contentY : contentX;
   float totalCross = 0.0f;
+  std::vector<float> lineCrossSizes(lines.size(), 0.0f);
 
   for (size_t li = 0; li < lines.size(); ++li) {
     const auto& line = lines[li];
     float usedMain = mainGap * static_cast<float>(line.size() > 1 ? line.size() - 1 : 0);
     float totalGrow = 0.0f;
-    float totalShrink = 0.0f;
+    float totalScaledShrink = 0.0f;
     for (size_t idx : line) {
       usedMain += infos[idx].baseMain;
       totalGrow += infos[idx].grow;
-      totalShrink += infos[idx].shrink;
+      totalScaledShrink += infos[idx].shrink * std::max(1.0f, infos[idx].baseMain);
     }
 
     float freeSpace = containerMain - usedMain;
@@ -747,10 +748,11 @@ void PresShell::LayoutFlex(LayoutBox& box, float containingW, float containingH,
         infos[idx].finalMain = infos[idx].baseMain + freeSpace * (infos[idx].grow / totalGrow);
       }
       freeSpace = 0.0f;
-    } else if (freeSpace < 0.0f && totalShrink > 0.0f) {
+    } else if (freeSpace < 0.0f && totalScaledShrink > 0.0f) {
       for (size_t idx : line) {
+        float scaled = infos[idx].shrink * std::max(1.0f, infos[idx].baseMain);
         infos[idx].finalMain =
-            std::max(0.0f, infos[idx].baseMain + freeSpace * (infos[idx].shrink / totalShrink));
+            std::max(0.0f, infos[idx].baseMain + freeSpace * (scaled / totalScaledShrink));
       }
       freeSpace = 0.0f;
     }
@@ -818,6 +820,13 @@ void PresShell::LayoutFlex(LayoutBox& box, float containingW, float containingH,
       mainCursor += targetMain + mainGap + extraBetween;
     }
 
+    // По W3C CSS Flexbox §9.4: в однострочном контейнере с заданным cross-размером
+    // поперечный размер единственной линии равен definiteCross!
+    if (lines.size() == 1 && hasDefiniteCross && definiteCross > lineCrossMax) {
+      lineCrossMax = definiteCross;
+    }
+    lineCrossSizes[li] = lineCrossMax;
+
     // Выравнивание по поперечной оси (align-items / align-self)
     for (size_t idx : line) {
       LayoutBox* it = infos[idx].item;
@@ -835,6 +844,42 @@ void PresShell::LayoutFlex(LayoutBox& box, float containingW, float containingH,
 
     crossCursor += lineCrossMax + (li + 1 < lines.size() ? crossGap : 0.0f);
     totalCross += lineCrossMax + (li + 1 < lines.size() ? crossGap : 0.0f);
+  }
+
+  // Многострочное выравнивание align-content (W3C CSS Flexbox §9.4)
+  if (lines.size() > 1 && hasDefiniteCross && definiteCross > totalCross) {
+    float freeCross = definiteCross - totalCross;
+    float startShift = 0.0f;
+    float extraBetween = 0.0f;
+    switch (s.align_content) {
+      case AlignContent::Center:
+        startShift = freeCross * 0.5f;
+        break;
+      case AlignContent::FlexEnd:
+        startShift = freeCross;
+        break;
+      case AlignContent::SpaceBetween:
+        extraBetween = freeCross / static_cast<float>(lines.size() - 1);
+        break;
+      case AlignContent::SpaceAround:
+        extraBetween = freeCross / static_cast<float>(lines.size());
+        startShift = extraBetween * 0.5f;
+        break;
+      case AlignContent::SpaceEvenly:
+        extraBetween = freeCross / static_cast<float>(lines.size() + 1);
+        startShift = extraBetween;
+        break;
+      default:
+        break;
+    }
+    if (startShift > 0.0f || extraBetween > 0.0f) {
+      for (size_t li = 0; li < lines.size(); ++li) {
+        float delta = startShift + extraBetween * static_cast<float>(li);
+        for (size_t idx : lines[li]) {
+          ShiftSubtree(*infos[idx].item, isRow ? 0.0f : delta, isRow ? delta : 0.0f);
+        }
+      }
+    }
   }
 
   if (!s.height.is_auto) {
@@ -924,14 +969,46 @@ void PresShell::LayoutGrid(LayoutBox& box, float containingW, float containingH,
     colX[c] = colX[c - 1] + colWidths[c - 1] + colGap;
   }
 
-  // Авто-размещение и явные grid-column / grid-row
+  // Авто-размещение и явные grid-column / grid-row (с поддержкой span и -1)
   size_t numRows = std::max<size_t>(
       s.grid_template_rows.size(),
       (items.size() + numCols - 1) / numCols);
   std::vector<float> rowHeights(std::max<size_t>(1, numRows), 0.0f);
-  for (size_t r = 0; r < s.grid_template_rows.size(); ++r) {
-    if (s.grid_template_rows[r].kind == style::values::computed::GridTrack::Kind::Px) {
-      rowHeights[r] = s.grid_template_rows[r].value;
+  float containerGridH = !s.height.is_auto
+                             ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
+                             : 0.0f;
+  if (!s.grid_template_rows.empty()) {
+    float fixedRowH = 0.0f;
+    float totalRowFr = 0.0f;
+    for (size_t r = 0; r < s.grid_template_rows.size(); ++r) {
+      const auto& tr = s.grid_template_rows[r];
+      if (tr.kind == style::values::computed::GridTrack::Kind::Px) {
+        rowHeights[r] = tr.value;
+        fixedRowH += tr.value;
+      } else if (tr.kind == style::values::computed::GridTrack::Kind::Percent && containerGridH > 0.0f) {
+        rowHeights[r] = containerGridH * tr.value / 100.0f;
+        fixedRowH += rowHeights[r];
+      } else if (tr.kind == style::values::computed::GridTrack::Kind::Fr) {
+        totalRowFr += tr.value;
+      } else if (tr.kind == style::values::computed::GridTrack::Kind::MinMax) {
+        rowHeights[r] = tr.min_px;
+        fixedRowH += tr.min_px;
+        totalRowFr += std::max(1.0f, tr.max_val);
+      }
+    }
+    if (containerGridH > 0.0f && totalRowFr > 0.0f) {
+      float gapsH = rowGap * static_cast<float>(s.grid_template_rows.size() > 1
+                                                    ? s.grid_template_rows.size() - 1
+                                                    : 0);
+      float remH = std::max(0.0f, containerGridH - gapsH - fixedRowH);
+      for (size_t r = 0; r < s.grid_template_rows.size(); ++r) {
+        const auto& tr = s.grid_template_rows[r];
+        if (tr.kind == style::values::computed::GridTrack::Kind::Fr) {
+          rowHeights[r] = remH * (tr.value / totalRowFr);
+        } else if (tr.kind == style::values::computed::GridTrack::Kind::MinMax) {
+          rowHeights[r] += remH * (std::max(1.0f, tr.max_val) / totalRowFr);
+        }
+      }
     }
   }
 
@@ -950,8 +1027,14 @@ void PresShell::LayoutGrid(LayoutBox& box, float containingW, float containingH,
                     : (cursor % numCols);
     c0 = std::min(c0, numCols - 1);
     size_t cSpan = 1;
-    if (it->style.grid_column_end > it->style.grid_column_start &&
-        it->style.grid_column_start > 0) {
+    if (it->style.grid_column_span > 0) {
+      cSpan = static_cast<size_t>(it->style.grid_column_span);
+    } else if (it->style.grid_column_end < 0) {
+      int32_t endLine = static_cast<int32_t>(numCols) + 2 + it->style.grid_column_end;
+      int32_t startLine = static_cast<int32_t>(c0) + 1;
+      if (endLine > startLine) cSpan = static_cast<size_t>(endLine - startLine);
+    } else if (it->style.grid_column_end > it->style.grid_column_start &&
+               it->style.grid_column_start > 0) {
       cSpan = static_cast<size_t>(it->style.grid_column_end - it->style.grid_column_start);
     }
     cSpan = std::min(cSpan, numCols - c0);
@@ -960,8 +1043,10 @@ void PresShell::LayoutGrid(LayoutBox& box, float containingW, float containingH,
                     ? static_cast<size_t>(it->style.grid_row_start - 1)
                     : (cursor / numCols);
     size_t rSpan = 1;
-    if (it->style.grid_row_end > it->style.grid_row_start &&
-        it->style.grid_row_start > 0) {
+    if (it->style.grid_row_span > 0) {
+      rSpan = static_cast<size_t>(it->style.grid_row_span);
+    } else if (it->style.grid_row_end > it->style.grid_row_start &&
+               it->style.grid_row_start > 0) {
       rSpan = static_cast<size_t>(it->style.grid_row_end - it->style.grid_row_start);
     }
     if (r0 + rSpan > rowHeights.size()) rowHeights.resize(r0 + rSpan, 0.0f);
@@ -976,6 +1061,15 @@ void PresShell::LayoutGrid(LayoutBox& box, float containingW, float containingH,
     float itemH = it->marginBox().height;
     if (rSpan == 1) {
       rowHeights[r0] = std::max(rowHeights[r0], itemH);
+    } else {
+      float curSpanH = 0.0f;
+      for (size_t rr = r0; rr < r0 + rSpan; ++rr) {
+        curSpanH += rowHeights[rr];
+        if (rr > r0) curSpanH += rowGap;
+      }
+      if (itemH > curSpanH) {
+        rowHeights[r0 + rSpan - 1] += (itemH - curSpanH);
+      }
     }
     placed.push_back({it, c0, cSpan, r0, rSpan});
     cursor += cSpan;
@@ -989,6 +1083,17 @@ void PresShell::LayoutGrid(LayoutBox& box, float containingW, float containingH,
   for (const auto& p : placed) {
     float curTop = p.item->marginBox().y;
     ShiftSubtree(*p.item, 0.0f, rowY[p.rowStart] - curTop);
+    if (p.rowSpan > 1 && p.item->style.height.is_auto) {
+      float spanH = 0.0f;
+      for (size_t rr = p.rowStart; rr < p.rowStart + p.rowSpan; ++rr) {
+        spanH += rowHeights[rr];
+        if (rr > p.rowStart) spanH += rowGap;
+      }
+      float chromeV = p.item->margin.top + p.item->margin.bottom +
+                      p.item->border.top + p.item->border.bottom +
+                      p.item->padding.top + p.item->padding.bottom;
+      p.item->contentBox.height = std::max(p.item->contentBox.height, spanH - chromeV);
+    }
   }
 
   float totalH = 0.0f;
@@ -1066,6 +1171,7 @@ void PresShell::LayoutPositionedChildren(LayoutBox& box, float viewportW,
                                          float viewportH) {
   Rect cb = box.paddingBox();
   for (auto& ch : box.children) {
+    ch->containingBlock = cb;
     if (ch->isOutOfFlow()) {
       bool isFixed = (ch->style.position == Position::Fixed);
       Rect ref = isFixed ? Rect{0, 0, viewportW, viewportH} : cb;
@@ -1120,16 +1226,49 @@ void PresShell::reflow(dom::Document& doc, float viewportWidth,
 //-----------------------------------------------------------------------------
 
 void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl,
-                         webrender::ResourceStore& resources) const {
+                         webrender::ResourceStore& resources,
+                         webrender::LayoutPoint scrollOffset) const {
   const auto& s = box.style;
   if (s.visibility == style::values::specified::Visibility::Hidden) return;
 
-  bool needsStacking = (s.opacity < 0.999f) || s.has_transform;
+  // Поддержка CSS position: sticky (зажатие в пределах содержащего блока родителя)
+  // и position: fixed (компенсация scrollOffset, привязка к вьюпорту)
+  float extraDx = 0.0f;
+  float extraDy = 0.0f;
+  if (s.position == Position::Fixed) {
+    extraDx = scrollOffset.x;
+    extraDy = scrollOffset.y;
+  } else if (s.position == Position::Sticky) {
+    Rect bb0 = box.borderBox();
+    if (s.top.has_value()) {
+      float desiredY = scrollOffset.y + *s.top;
+      if (desiredY > bb0.y) {
+        float maxY = box.containingBlock.bottom() > 0.0f
+                         ? std::max(bb0.y, box.containingBlock.bottom() - bb0.height)
+                         : desiredY;
+        extraDy = std::min(desiredY, maxY) - bb0.y;
+      }
+    }
+    if (s.left.has_value()) {
+      float desiredX = scrollOffset.x + *s.left;
+      if (desiredX > bb0.x) {
+        float maxX = box.containingBlock.right() > 0.0f
+                         ? std::max(bb0.x, box.containingBlock.right() - bb0.width)
+                         : desiredX;
+        extraDx = std::min(desiredX, maxX) - bb0.x;
+      }
+    }
+  }
+
+  bool needsStacking = (s.opacity < 0.999f) || s.has_transform ||
+                       extraDx != 0.0f || extraDy != 0.0f;
   if (needsStacking) {
     webrender::PushStackingContextItem sc;
     sc.bounds = box.borderBox().toWr();
     sc.opacity = s.opacity;
     if (s.has_transform) sc.transform.m = s.transform;
+    sc.transform.m[3] += extraDx;
+    sc.transform.m[7] += extraDy;
     sc.hitTag = box.hitTag;
     dl.pushStackingContext(sc);
   }
@@ -1278,7 +1417,12 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
     }
   }
 
-  // 6. Текстовые строки
+  // 6. Маркер списка (<li>) и текстовые строки
+  if (!box.listMarker.empty()) {
+    float markerX = std::max(0.0f, box.contentBox.x - std::max(16.0f, s.font_size * 1.1f));
+    dl.pushText({markerX, box.contentBox.y}, box.listMarker, s.font_size,
+                ToWrColor(s.color), s.font_weight, false, false, box.hitTag);
+  }
   if (box.kind == BoxKind::Text) {
     for (const auto& ln : box.lines) {
       dl.pushText({ln.x, ln.y}, ln.text, s.font_size, ToWrColor(s.color),
@@ -1306,7 +1450,7 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
                      return za < zb;
                    });
   for (const LayoutBox* ch : ordered) {
-    PaintBox(*ch, dl, resources);
+    PaintBox(*ch, dl, resources, scrollOffset);
   }
 
   if (clipOverflow) dl.popClip();
@@ -1327,7 +1471,7 @@ webrender::BuiltDisplayList PresShell::buildDisplayList(
     dl.pushStackingContext(sc);
   }
 
-  PaintBox(*mRoot, dl, resources);
+  PaintBox(*mRoot, dl, resources, scrollOffset);
 
   if (hasScroll) dl.popStackingContext();
   return dl.finalize(epoch);

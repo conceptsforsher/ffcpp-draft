@@ -654,6 +654,96 @@ void BlitRgba(Framebuffer& fb, const LayoutRect& dstRect,
   }
 }
 
+void BlitTransformedRgba(Framebuffer& fb, const Framebuffer& src,
+                         const Transform3D& transform, LayoutPoint pivot,
+                         float opacity, const std::vector<ClipRegion>& clips,
+                         MixBlendMode mode) {
+  if (opacity <= 0.0f || src.width() <= 0 || src.height() <= 0) return;
+
+  const float a = transform.m[0];
+  const float c = transform.m[1];
+  const float tx = transform.m[3];
+  const float b = transform.m[4];
+  const float d = transform.m[5];
+  const float ty = transform.m[7];
+
+  const float det = a * d - b * c;
+  if (std::fabs(det) < 1e-6f) return;
+  const float invDet = 1.0f / det;
+
+  const int dstW = fb.width();
+  const int dstH = fb.height();
+  const int srcW = src.width();
+  const int srcH = src.height();
+  const uint8_t* srcData = src.data();
+
+  auto sampleBilinear = [&](float sx, float sy) -> ColorF {
+    // Преобразуем в координаты центров пикселей [0 .. srcW-1]
+    float fx = sx - 0.5f;
+    float fy = sy - 0.5f;
+    if (fx < -0.5f || fy < -0.5f || fx > static_cast<float>(srcW) - 0.5f ||
+        fy > static_cast<float>(srcH) - 0.5f) {
+      return ColorF::transparent();
+    }
+    int x0 = static_cast<int>(std::floor(fx));
+    int y0 = static_cast<int>(std::floor(fy));
+    float txFrac = fx - static_cast<float>(x0);
+    float tyFrac = fy - static_cast<float>(y0);
+    int x1 = std::clamp(x0 + 1, 0, srcW - 1);
+    int y1 = std::clamp(y0 + 1, 0, srcH - 1);
+    x0 = std::clamp(x0, 0, srcW - 1);
+    y0 = std::clamp(y0, 0, srcH - 1);
+
+    auto fetch = [&](int x, int y) -> ColorF {
+      size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(srcW) +
+                    static_cast<size_t>(x)) * 4;
+      return {srcData[idx] / 255.0f, srcData[idx + 1] / 255.0f,
+              srcData[idx + 2] / 255.0f, srcData[idx + 3] / 255.0f};
+    };
+    ColorF c00 = fetch(x0, y0);
+    ColorF c10 = fetch(x1, y0);
+    ColorF c01 = fetch(x0, y1);
+    ColorF c11 = fetch(x1, y1);
+
+    float w00 = (1.0f - txFrac) * (1.0f - tyFrac);
+    float w10 = txFrac * (1.0f - tyFrac);
+    float w01 = (1.0f - txFrac) * tyFrac;
+    float w11 = txFrac * tyFrac;
+
+    // Предумноженная билинейная интерполяция для чистых краёв
+    float outA = c00.a * w00 + c10.a * w10 + c01.a * w01 + c11.a * w11;
+    if (outA <= 1e-4f) return ColorF::transparent();
+    float outR = (c00.r * c00.a * w00 + c10.r * c10.a * w10 +
+                  c01.r * c01.a * w01 + c11.r * c11.a * w11) / outA;
+    float outG = (c00.g * c00.a * w00 + c10.g * c10.a * w10 +
+                  c01.g * c01.a * w01 + c11.g * c11.a * w11) / outA;
+    float outB = (c00.b * c00.a * w00 + c10.b * c10.a * w10 +
+                  c01.b * c01.a * w01 + c11.b * c11.a * w11) / outA;
+    return {outR, outG, outB, outA};
+  };
+
+  for (int y = 0; y < dstH; ++y) {
+    float py = static_cast<float>(y) + 0.5f;
+    float ry = py - pivot.y - ty;
+    for (int x = 0; x < dstW; ++x) {
+      float px = static_cast<float>(x) + 0.5f;
+      float rx = px - pivot.x - tx;
+      float sx = pivot.x + (d * rx - c * ry) * invDet;
+      float sy = pivot.y + (-b * rx + a * ry) * invDet;
+      if (sx < 0.0f || sy < 0.0f || sx >= static_cast<float>(srcW) ||
+          sy >= static_cast<float>(srcH)) {
+        continue;
+      }
+      ColorF sampled = sampleBilinear(sx, sy);
+      if (sampled.a <= 1e-4f) continue;
+      float cov = EvaluateClipCoverage(px, py, clips);
+      if (cov <= 0.001f) continue;
+      sampled.a *= opacity * cov;
+      fb.blendPixel(x, y, sampled, mode);
+    }
+  }
+}
+
 //-----------------------------------------------------------------------------
 // Разделимое гауссово размытие и цветовые фильтры
 //-----------------------------------------------------------------------------

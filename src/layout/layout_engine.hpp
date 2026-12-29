@@ -81,6 +81,8 @@ struct LayoutBox {
   EdgeSizes margin{};
 
   std::string rawText;
+  std::string listMarker;
+  Rect containingBlock{};
   std::vector<TextLine> lines;
   uint64_t hitTag{0};
 
@@ -160,7 +162,8 @@ class PresShell {
   void ShiftSubtree(LayoutBox& box, float dx, float dy);
 
   void PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl,
-                webrender::ResourceStore& resources) const;
+                webrender::ResourceStore& resources,
+                webrender::LayoutPoint scrollOffset) const;
 
   std::unique_ptr<LayoutBox> mRoot;
   float mViewportW{1280.0f};

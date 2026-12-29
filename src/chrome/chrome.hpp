@@ -177,8 +177,10 @@ class BrowserTab {
   // Выполнение произвольного JS в контексте вкладки с обновлением экрана.
   js::EvalResult evalJs(std::string_view code, bool rerender = true);
 
-  // Интерактивность: клик (включая переход по <a>), прокрутка, поиск на странице.
+  // Интерактивность: клик (фокус + переход по <a>), движение мыши (:hover), прокрутка, анимации.
   std::optional<std::string> handleClick(float x, float y);
+  bool handleMouseMove(float x, float y);
+  size_t tickAnimations(float elapsedSeconds);
   void scrollBy(float dx, float dy);
   size_t findInPage(std::string_view needle) const;
 

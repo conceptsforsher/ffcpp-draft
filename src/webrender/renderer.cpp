@@ -189,32 +189,50 @@ RenderStats Renderer::render(const BuiltDisplayList& displayList,
     MixBlendMode blendMode{MixBlendMode::Normal};
     std::vector<FilterOp> filters;
     bool isOffscreen{false};
+    bool hasAffineTransform{false};
+    Transform3D affineTransform{Transform3D::identity()};
+    LayoutPoint transformPivot{0.0f, 0.0f};
   };
 
   std::vector<LayerFrame> layers;
   layers.push_back({&target, nullptr, {}, {0.0f, 0.0f}, 1.0f,
-                    MixBlendMode::Normal, {}, false});
+                    MixBlendMode::Normal, {}, false, false,
+                    Transform3D::identity(), {0.0f, 0.0f}});
 
   for (const auto& item : displayList.items) {
     LayerFrame& cur = layers.back();
 
     if (const auto* sc = std::get_if<PushStackingContextItem>(&item)) {
+      const auto& tm = sc->transform.m;
+      bool hasNonTrans = (std::fabs(tm[0] - 1.0f) > 1e-4f) ||
+                         (std::fabs(tm[1]) > 1e-4f) ||
+                         (std::fabs(tm[4]) > 1e-4f) ||
+                         (std::fabs(tm[5] - 1.0f) > 1e-4f);
       LayoutPoint nextOff{
-          cur.offset.x + sc->transform.m[3] - sc->scrollOffset.x,
-          cur.offset.y + sc->transform.m[7] - sc->scrollOffset.y,
+          cur.offset.x + (hasNonTrans ? 0.0f : tm[3]) - sc->scrollOffset.x,
+          cur.offset.y + (hasNonTrans ? 0.0f : tm[7]) - sc->scrollOffset.y,
       };
-      bool needOffscreen = (sc->opacity < 0.999f) ||
+      bool needOffscreen = hasNonTrans ||
+                           (sc->opacity < 0.999f) ||
                            (sc->blendMode != MixBlendMode::Normal) ||
                            !sc->filters.empty();
       if (needOffscreen) {
         auto off = std::make_unique<swgl::Framebuffer>(target.width(), target.height());
         swgl::Framebuffer* raw = off.get();
         ++stats.offscreenLayers;
-        layers.push_back({raw, std::move(off), cur.clips, nextOff, sc->opacity,
-                          sc->blendMode, sc->filters, true});
+        LayoutRect worldBounds = OffsetRect(sc->bounds, {cur.offset.x - sc->scrollOffset.x,
+                                                         cur.offset.y - sc->scrollOffset.y});
+        LayoutPoint pivot{worldBounds.x + worldBounds.width * 0.5f,
+                          worldBounds.y + worldBounds.height * 0.5f};
+        // Для аффинного слоя рендерим без внешних клипов (клипы родителя применятся при блиттинге)
+        layers.push_back({raw, std::move(off),
+                          hasNonTrans ? std::vector<swgl::ClipRegion>{} : cur.clips,
+                          nextOff, sc->opacity, sc->blendMode, sc->filters, true,
+                          hasNonTrans, sc->transform, pivot});
       } else {
         layers.push_back({cur.fb, nullptr, cur.clips, nextOff, 1.0f,
-                          MixBlendMode::Normal, {}, false});
+                          MixBlendMode::Normal, {}, false, false,
+                          Transform3D::identity(), {0.0f, 0.0f}});
       }
       continue;
     }
@@ -228,13 +246,20 @@ RenderStats Renderer::render(const BuiltDisplayList& displayList,
           swgl::ApplyFilterOp(*finished.ownedOffscreen, fop);
         }
         LayerFrame& parent = layers.back();
-        swgl::BlitRgba(
-            *parent.fb,
-            {0.0f, 0.0f, static_cast<float>(target.width()),
-             static_cast<float>(target.height())},
-            finished.ownedOffscreen->data(), finished.ownedOffscreen->width(),
-            finished.ownedOffscreen->height(), {}, finished.opacity, {},
-            finished.blendMode);
+        if (finished.hasAffineTransform) {
+          swgl::BlitTransformedRgba(*parent.fb, *finished.ownedOffscreen,
+                                    finished.affineTransform,
+                                    finished.transformPivot, finished.opacity,
+                                    parent.clips, finished.blendMode);
+        } else {
+          swgl::BlitRgba(
+              *parent.fb,
+              {0.0f, 0.0f, static_cast<float>(target.width()),
+               static_cast<float>(target.height())},
+              finished.ownedOffscreen->data(), finished.ownedOffscreen->width(),
+              finished.ownedOffscreen->height(), {}, finished.opacity, {},
+              finished.blendMode);
+        }
       }
       continue;
     }

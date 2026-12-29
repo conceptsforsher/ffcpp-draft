@@ -328,8 +328,12 @@ js::EvalResult BrowserTab::evalJs(std::string_view code, bool rerender) {
 
 std::optional<std::string> BrowserTab::handleClick(float x, float y) {
   dom::Element* hit = mPresShell.hitTest(x, y, mCompositor.apz().scrollOffset());
-  if (!hit) return std::nullopt;
+  if (!hit) {
+    if (mWindow.document().setFocusedElement(nullptr)) updateAndRender();
+    return std::nullopt;
+  }
 
+  mWindow.document().setFocusedElement(hit);
   dom::Event clickEv("click", true, true);
   clickEv.clientX = x;
   clickEv.clientY = y;
@@ -343,6 +347,46 @@ std::optional<std::string> BrowserTab::handleClick(float x, float y) {
     }
   }
   return std::nullopt;
+}
+
+bool BrowserTab::handleMouseMove(float x, float y) {
+  dom::Element* hit = mPresShell.hitTest(x, y, mCompositor.apz().scrollOffset());
+  if (mWindow.document().setHoveredElement(hit)) {
+    updateAndRender();
+    return true;
+  }
+  return false;
+}
+
+size_t BrowserTab::tickAnimations(float elapsedSeconds) {
+  style::stylesheets::MediaEvaluationContext mctx;
+  mctx.viewport_width = static_cast<float>(mWidth);
+  mctx.viewport_height = static_cast<float>(mHeight);
+  mStylist.set_media_context(mctx);
+
+  mWindow.document().computeStyles(mStylist, true);
+  size_t animated = 0;
+  auto applyRec = [&](auto& self, dom::Node& node,
+                      const style::values::computed::ComputedValues* parentStyle) -> void {
+    const style::values::computed::ComputedValues* nextParent = parentStyle;
+    if (node.nodeType() == dom::NodeType::Element) {
+      auto& el = static_cast<dom::Element&>(node);
+      if (mStylist.apply_keyframe_animation(elapsedSeconds, el.computedStyle, parentStyle)) {
+        ++animated;
+      }
+      nextParent = &el.computedStyle;
+    }
+    for (const auto& ch : node.childNodes()) {
+      self(self, *ch, nextParent);
+    }
+  };
+  if (auto* root = mWindow.document().documentElement()) {
+    applyRec(applyRec, *root, nullptr);
+  }
+  mPresShell.reflow(mWindow.document(), static_cast<float>(mWidth),
+                    static_cast<float>(mHeight));
+  mCompositor.compositeFrame(mPresShell, webrender::ColorF::white());
+  return animated;
 }
 
 void BrowserTab::scrollBy(float dx, float dy) {
@@ -1363,7 +1407,9 @@ void BrowserChromeWindow::HandleMouse(const widget::MouseEvent& ev) {
   if (!active) return;
 
   float contentY = ev.y - static_cast<float>(kChromeHeight);
-  if (ev.kind == widget::MouseEventKind::Wheel) {
+  if (ev.kind == widget::MouseEventKind::Move) {
+    active->handleMouseMove(ev.x, contentY);
+  } else if (ev.kind == widget::MouseEventKind::Wheel) {
     active->scrollBy(ev.wheelDeltaX, ev.wheelDeltaY);
   } else if (ev.kind == widget::MouseEventKind::Up && ev.button == 0) {
     if (auto href = active->handleClick(ev.x, contentY); href.has_value()) {

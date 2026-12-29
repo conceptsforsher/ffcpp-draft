@@ -476,6 +476,12 @@ class Document : public Node {
   // Автоматически загружает externalStylesheets и теги <style> документа.
   void computeStyles(style::Stylist& stylist, bool loadDocumentStyles = true);
 
+  // Интерактивные состояния документа (:hover, :focus, :focus-within).
+  bool setHoveredElement(Element* el);
+  bool setFocusedElement(Element* el);
+  Element* hoveredElement() const noexcept { return mHoveredEl; }
+  Element* activeElement() const noexcept { return mFocusedEl; }
+
   // Регистрация MutationObserver.
   void registerObserver(MutationObserver* obs);
   void unregisterObserver(MutationObserver* obs);
@@ -485,6 +491,8 @@ class Document : public Node {
   std::vector<std::string> externalStylesheets;
 
  private:
+  Element* mHoveredEl{nullptr};
+  Element* mFocusedEl{nullptr};
   std::vector<MutationObserver*> mObservers;
 };
 

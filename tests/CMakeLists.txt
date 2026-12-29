@@ -91,3 +91,7 @@ add_test(NAME wpt_conformance_test COMMAND wpt_conformance_test)
 add_executable(fission_multiprocess_test fission_multiprocess_test.cpp)
 target_link_libraries(fission_multiprocess_test PRIVATE chrome)
 add_test(NAME fission_multiprocess_test COMMAND fission_multiprocess_test)
+
+add_executable(layout_reftest layout_reftest.cpp)
+target_link_libraries(layout_reftest PRIVATE chrome)
+add_test(NAME layout_reftest COMMAND layout_reftest)

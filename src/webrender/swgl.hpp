@@ -79,6 +79,12 @@ void BlitRgba(Framebuffer& fb, const LayoutRect& dstRect,
               const std::vector<ClipRegion>& clips,
               MixBlendMode mode = MixBlendMode::Normal);
 
+// Аффинный 2D-блиттинг offscreen-слоя с матрицей CSS Transform (scale/rotate/skew/matrix).
+void BlitTransformedRgba(Framebuffer& fb, const Framebuffer& src,
+                         const Transform3D& transform, LayoutPoint pivot,
+                         float opacity, const std::vector<ClipRegion>& clips,
+                         MixBlendMode mode = MixBlendMode::Normal);
+
 // Разделимое гауссово размытие и цветовые фильтры CSS.
 void ApplyGaussianBlur(Framebuffer& fb, float sigma);
 void ApplyFilterOp(Framebuffer& fb, const FilterOp& op);

@@ -111,6 +111,16 @@ enum class AlignItems : uint8_t {
   Baseline,
 };
 
+enum class AlignContent : uint8_t {
+  Stretch = 0,
+  FlexStart,
+  FlexEnd,
+  Center,
+  SpaceBetween,
+  SpaceAround,
+  SpaceEvenly,
+};
+
 enum class TextAlign : uint8_t {
   Start = 0,
   End,

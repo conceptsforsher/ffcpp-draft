@@ -8,7 +8,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <map>
+
+#include "style/values/animated/transform.hpp"
 
 namespace style {
 
@@ -352,6 +356,120 @@ void Stylist::style_tree(gecko::GeckoNode& root) const {
     }
   };
   walk(walk, root, nullptr);
+}
+
+const stylesheets::KeyframesRule* Stylist::find_keyframes(
+    std::string_view name) const {
+  if (name.empty() || name == "none") return nullptr;
+  const stylesheets::KeyframesRule* found = nullptr;
+  for (const auto& s : mSheets) {
+    for (const auto& kr : s->keyframes_rules) {
+      if (kr.name() == name) found = &kr;
+    }
+  }
+  return found;
+}
+
+bool Stylist::apply_keyframe_animation(
+    float elapsed_s, values::computed::ComputedValues& style,
+    const values::computed::ComputedValues* parent_style) const {
+  if (style.animation_name.empty() || style.animation_name == "none" ||
+      style.animation_duration_s <= 0.0f) {
+    return false;
+  }
+  const auto* rule = find_keyframes(style.animation_name);
+  if (!rule || rule->keyframes().empty()) return false;
+
+  float activeTime = elapsed_s - style.animation_delay_s;
+  if (activeTime < 0.0f) return false;
+
+  float progress = 0.0f;
+  if (style.animation_iteration_count < 0.0f) {
+    // infinite
+    progress = std::fmod(activeTime / style.animation_duration_s, 1.0f);
+    if (progress < 0.0f) progress += 1.0f;
+  } else {
+    float totalDur = style.animation_duration_s * style.animation_iteration_count;
+    if (totalDur <= 0.0f) return false;
+    if (activeTime >= totalDur) {
+      progress = 1.0f;
+    } else {
+      progress = std::fmod(activeTime / style.animation_duration_s, 1.0f);
+    }
+  }
+
+  // Выбор функции плавности CSS Easing L1
+  animation::ComputedEasing easing = animation::ComputedEasing::ease();
+  std::string tf = ToLower(style.animation_timing_function);
+  if (tf == "linear") easing = animation::ComputedEasing::linear();
+  else if (tf == "ease-in") easing = animation::ComputedEasing::ease_in();
+  else if (tf == "ease-out") easing = animation::ComputedEasing::ease_out();
+  else if (tf == "ease-in-out") easing = animation::ComputedEasing::ease_in_out();
+  float eased = animation::apply_easing(progress, easing);
+
+  // Определяем пару ключевых кадров [kfA, kfB] вокруг eased
+  const auto& kfs = rule->keyframes();
+  const stylesheets::Keyframe* kfA = &kfs.front();
+  const stylesheets::Keyframe* kfB = &kfs.back();
+  for (size_t i = 0; i < kfs.size(); ++i) {
+    if (kfs[i].offset <= eased) kfA = &kfs[i];
+    if (kfs[i].offset >= eased) {
+      kfB = &kfs[i];
+      break;
+    }
+  }
+
+  float span = kfB->offset - kfA->offset;
+  float localT = (span > 1e-6f) ? std::clamp((eased - kfA->offset) / span, 0.0f, 1.0f)
+                                : 1.0f;
+
+  // Вычисляем стили в кадрах A и B на основе текущего базового стиля
+  values::computed::ComputedValues stA = style;
+  values::computed::ComputedValues stB = style;
+  auto applyBlock = [&](const properties::PropertyDeclarationBlock& blk,
+                        values::computed::ComputedValues& target) {
+    for (const auto& decl : blk.declarations()) {
+      for (const auto& [lh, val] :
+           properties::expand_shorthand(decl.name, decl.value)) {
+        properties::apply_property_to_computed(
+            lh, val, target, parent_style, mMediaCtx.root_font_size,
+            mMediaCtx.viewport_width, mMediaCtx.viewport_height);
+      }
+    }
+  };
+  applyBlock(kfA->block, stA);
+  applyBlock(kfB->block, stB);
+
+  auto lerp = [](float a, float b, float t) noexcept { return a + (b - a) * t; };
+  auto lerpColor = [&](const color::RGBAColor& a, const color::RGBAColor& b) {
+    return color::RGBAColor{lerp(a.red, b.red, localT),
+                            lerp(a.green, b.green, localT),
+                            lerp(a.blue, b.blue, localT),
+                            lerp(a.alpha, b.alpha, localT)};
+  };
+
+  style.opacity = lerp(stA.opacity, stB.opacity, localT);
+  style.color = lerpColor(stA.color, stB.color);
+  style.background_color = lerpColor(stA.background_color, stB.background_color);
+  if (!stA.width.is_auto && !stB.width.is_auto &&
+      !stA.width.is_percentage && !stB.width.is_percentage) {
+    style.width = values::specified::LengthPercentage::px(
+        lerp(stA.width.value, stB.width.value, localT));
+  }
+  if (!stA.height.is_auto && !stB.height.is_auto &&
+      !stA.height.is_percentage && !stB.height.is_percentage) {
+    style.height = values::specified::LengthPercentage::px(
+        lerp(stA.height.value, stB.height.value, localT));
+  }
+  if (stA.left && stB.left) style.left = lerp(*stA.left, *stB.left, localT);
+  if (stA.top && stB.top) style.top = lerp(*stA.top, *stB.top, localT);
+  if (stA.has_transform || stB.has_transform) {
+    style.has_transform = true;
+    for (size_t i = 0; i < 16; ++i) {
+      style.transform[i] = lerp(stA.transform[i], stB.transform[i], localT);
+    }
+  }
+  return true;
 }
 
 }  // namespace style

@@ -123,6 +123,7 @@ struct ComputedValues {
   specified::FlexWrap flex_wrap{specified::FlexWrap::NoWrap};
   specified::JustifyContent justify_content{specified::JustifyContent::FlexStart};
   specified::AlignItems align_items{specified::AlignItems::Stretch};
+  specified::AlignContent align_content{specified::AlignContent::Stretch};
   std::optional<specified::AlignItems> align_self;
   float flex_grow{0.0f};
   float flex_shrink{1.0f};
@@ -136,8 +137,18 @@ struct ComputedValues {
   std::vector<GridTrack> grid_template_rows;
   int32_t grid_column_start{0};
   int32_t grid_column_end{0};
+  int32_t grid_column_span{0};
   int32_t grid_row_start{0};
   int32_t grid_row_end{0};
+  int32_t grid_row_span{0};
+
+  // Списки и CSS Animations Level 1
+  std::string list_style_type{"disc"};
+  std::string animation_name{"none"};
+  float animation_duration_s{0.0f};
+  float animation_delay_s{0.0f};
+  float animation_iteration_count{1.0f};  // < 0 означает infinite
+  std::string animation_timing_function{"ease"};
 
   // Пользовательские CSS-переменные (--*) и карта сырых вычисленных значений
   std::unordered_map<std::string, std::string> custom_properties;
@@ -166,6 +177,7 @@ struct ComputedValues {
     child.letter_spacing = parent.letter_spacing;
     child.word_spacing = parent.word_spacing;
     child.text_indent = parent.text_indent;
+    child.list_style_type = parent.list_style_type;
     child.custom_properties = parent.custom_properties;
     return child;
   }

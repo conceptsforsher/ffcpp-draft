@@ -64,7 +64,23 @@ std::unique_ptr<style::gecko::GeckoNode> BuildGeckoSubtree(
     g->class_list_ = SplitClasses(el.className());
     g->attributes_ = el.attributes();
     g->inline_style_ = el.getAttribute("style");
-    g->state_flags_ = el.stateFlags();
+    uint32_t flags = el.stateFlags();
+    if (el.checked || el.hasAttribute("checked")) {
+      flags |= style::gecko::STATE_CHECKED;
+    }
+    if (el.hasAttribute("disabled")) {
+      flags |= style::gecko::STATE_DISABLED;
+    } else if (g->tag_name_ == "input" || g->tag_name_ == "button" ||
+               g->tag_name_ == "select" || g->tag_name_ == "textarea") {
+      flags |= style::gecko::STATE_ENABLED;
+    }
+    if (g->tag_name_ == "a" && el.hasAttribute("href")) {
+      flags |= style::gecko::STATE_LINK;
+    }
+    if (el.hasAttribute("required")) {
+      flags |= style::gecko::STATE_REQUIRED;
+    }
+    g->state_flags_ = flags;
     g->is_text_ = false;
     map[&el] = g.get();
   } else if (domNode.nodeType() == NodeType::Text) {
@@ -1042,6 +1058,39 @@ void Document::computeStyles(style::Stylist& stylist, bool loadDocumentStyles) {
   for (auto& [domEl, gNode] : map) {
     const_cast<Element*>(domEl)->computedStyle = gNode->computed_style_;
   }
+}
+
+bool Document::setHoveredElement(Element* el) {
+  if (mHoveredEl == el) return false;
+  // Снимаем STATE_HOVER со старой цепочки предков и ставим на новую (CSS Selectors L4)
+  for (Element* cur = mHoveredEl; cur != nullptr; cur = cur->parentElement()) {
+    cur->setStateFlag(style::gecko::STATE_HOVER, false);
+  }
+  mHoveredEl = el;
+  for (Element* cur = mHoveredEl; cur != nullptr; cur = cur->parentElement()) {
+    cur->setStateFlag(style::gecko::STATE_HOVER, true);
+  }
+  return true;
+}
+
+bool Document::setFocusedElement(Element* el) {
+  if (mFocusedEl == el) return false;
+  if (mFocusedEl) {
+    mFocusedEl->setStateFlag(style::gecko::STATE_FOCUS, false);
+    mFocusedEl->setStateFlag(style::gecko::STATE_FOCUS_VISIBLE, false);
+    for (Element* cur = mFocusedEl; cur != nullptr; cur = cur->parentElement()) {
+      cur->setStateFlag(style::gecko::STATE_FOCUS_WITHIN, false);
+    }
+  }
+  mFocusedEl = el;
+  if (mFocusedEl) {
+    mFocusedEl->setStateFlag(style::gecko::STATE_FOCUS, true);
+    mFocusedEl->setStateFlag(style::gecko::STATE_FOCUS_VISIBLE, true);
+    for (Element* cur = mFocusedEl; cur != nullptr; cur = cur->parentElement()) {
+      cur->setStateFlag(style::gecko::STATE_FOCUS_WITHIN, true);
+    }
+  }
+  return true;
 }
 
 void Document::registerObserver(MutationObserver* obs) {

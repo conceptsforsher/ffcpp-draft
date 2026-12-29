@@ -56,6 +56,26 @@ struct ComputedTransformOp {
     op.m[5] = c;
     return op;
   }
+
+  static ComputedTransformOp skew(float radX, float radY) noexcept {
+    ComputedTransformOp op;
+    op.m[1] = std::tan(radX);
+    op.m[4] = std::tan(radY);
+    return op;
+  }
+
+  static constexpr ComputedTransformOp matrix2d(float a, float b, float c,
+                                                float d, float e,
+                                                float f) noexcept {
+    ComputedTransformOp op;
+    op.m[0] = a;
+    op.m[1] = c;
+    op.m[3] = e;
+    op.m[4] = b;
+    op.m[5] = d;
+    op.m[7] = f;
+    return op;
+  }
 };
 
 struct MatrixDecomposed {

@@ -57,6 +57,12 @@ class Stylist {
   // Загрузка встроенной UA-таблицы стилей HTML5 (соответствует layout/style/res/html.css).
   void install_default_ua_stylesheet();
 
+  // Поиск правила @keyframes по имени и вычисление интерполированного состояния на момент elapsed_s.
+  const stylesheets::KeyframesRule* find_keyframes(std::string_view name) const;
+  bool apply_keyframe_animation(
+      float elapsed_s, values::computed::ComputedValues& style,
+      const values::computed::ComputedValues* parent_style = nullptr) const;
+
   const invalidation::InvalidationMap& invalidation_map() const noexcept {
     return mInvalidationMap;
   }

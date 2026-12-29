@@ -610,6 +610,43 @@ std::vector<std::pair<std::string, std::string>> expand_shorthand(
     return out;
   }
 
+  if (prop == "animation") {
+    std::string animName = "none";
+    std::string dur = "0s";
+    std::string delay = "0s";
+    std::string timing = "ease";
+    std::string iters = "1";
+    int timeCount = 0;
+    for (const auto& t : toks) {
+      std::string lt = ToLower(t);
+      bool isTime = (lt.size() >= 2 && lt.back() == 's' &&
+                     (std::isdigit(static_cast<unsigned char>(lt[0])) || lt[0] == '.' || lt[0] == '-'));
+      if (isTime) {
+        if (timeCount == 0) dur = lt;
+        else if (timeCount == 1) delay = lt;
+        ++timeCount;
+      } else if (lt == "linear" || lt == "ease" || lt == "ease-in" ||
+                 lt == "ease-out" || lt == "ease-in-out" ||
+                 lt.rfind("cubic-bezier(", 0) == 0 || lt.rfind("steps(", 0) == 0) {
+        timing = lt;
+      } else if (lt == "infinite" ||
+                 (!lt.empty() && std::isdigit(static_cast<unsigned char>(lt[0])))) {
+        iters = lt;
+      } else if (lt != "normal" && lt != "reverse" && lt != "alternate" &&
+                 lt != "alternate-reverse" && lt != "forwards" &&
+                 lt != "backwards" && lt != "both" && lt != "running" &&
+                 lt != "paused") {
+        animName = t;
+      }
+    }
+    out.emplace_back("animation-name", animName);
+    out.emplace_back("animation-duration", dur);
+    out.emplace_back("animation-timing-function", timing);
+    out.emplace_back("animation-delay", delay);
+    out.emplace_back("animation-iteration-count", iters);
+    return out;
+  }
+
   out.emplace_back(prop, val);
   return out;
 }
@@ -1126,6 +1163,35 @@ void apply_property_to_computed(
     else out.align_self = ai;
     return;
   }
+  if (name == "align-content") {
+    if (lv == "flex-start" || lv == "start") out.align_content = AlignContent::FlexStart;
+    else if (lv == "flex-end" || lv == "end") out.align_content = AlignContent::FlexEnd;
+    else if (lv == "center") out.align_content = AlignContent::Center;
+    else if (lv == "space-between") out.align_content = AlignContent::SpaceBetween;
+    else if (lv == "space-around") out.align_content = AlignContent::SpaceAround;
+    else if (lv == "space-evenly") out.align_content = AlignContent::SpaceEvenly;
+    else out.align_content = AlignContent::Stretch;
+    return;
+  }
+  if (name == "list-style-type") {
+    out.list_style_type = lv;
+    return;
+  }
+  auto parseTimeSec = [](std::string_view s) -> float {
+    std::string t = ToLower(Trim(s));
+    float v = std::strtof(t.c_str(), nullptr);
+    if (t.size() >= 2 && t.substr(t.size() - 2) == "ms") return v * 0.001f;
+    return v;
+  };
+  if (name == "animation-name") { out.animation_name = Trim(val); return; }
+  if (name == "animation-duration") { out.animation_duration_s = std::max(0.0f, parseTimeSec(lv)); return; }
+  if (name == "animation-delay") { out.animation_delay_s = parseTimeSec(lv); return; }
+  if (name == "animation-timing-function") { out.animation_timing_function = lv; return; }
+  if (name == "animation-iteration-count") {
+    out.animation_iteration_count =
+        (lv == "infinite") ? -1.0f : std::max(0.0f, std::strtof(lv.c_str(), nullptr));
+    return;
+  }
   if (name == "flex-grow") {
     out.flex_grow = std::max(0.0f, std::strtof(lv.c_str(), nullptr));
     return;
@@ -1153,7 +1219,21 @@ void apply_property_to_computed(
       auto parseOne = [&](std::string_view t) {
         std::string lt = ToLower(Trim(t));
         values::computed::GridTrack gt;
-        if (lt == "auto") {
+        if (lt.rfind("minmax(", 0) == 0 && lt.back() == ')') {
+          std::string inner = lt.substr(7, lt.size() - 8);
+          auto parts = cssparser::SplitTopLevel(inner, ',');
+          if (parts.size() == 2) {
+            gt.kind = values::computed::GridTrack::Kind::MinMax;
+            gt.min_px = ParseLengthPxOrCalc(parts[0], out.font_size, root_font_size,
+                                            viewport_width, viewport_height);
+            std::string mx = ToLower(Trim(parts[1]));
+            if (mx.size() > 2 && mx.substr(mx.size() - 2) == "fr") {
+              gt.max_val = std::max(0.0f, std::strtof(mx.c_str(), nullptr));
+            } else {
+              gt.max_val = 1.0f;
+            }
+          }
+        } else if (lt == "auto") {
           gt.kind = values::computed::GridTrack::Kind::Auto;
         } else if (lt.size() > 2 && lt.substr(lt.size() - 2) == "fr") {
           gt.kind = values::computed::GridTrack::Kind::Fr;
@@ -1190,6 +1270,42 @@ void apply_property_to_computed(
     }
     if (name == "grid-template-columns") out.grid_template_columns = std::move(tracks);
     else out.grid_template_rows = std::move(tracks);
+    return;
+  }
+
+  // grid-column / grid-row ("1 / 3", "span 2", "2 / span 2", "1 / -1")
+  if (name == "grid-column" || name == "grid-row") {
+    int32_t startLine = 0, endLine = 0, spanCount = 0;
+    if (lv != "auto") {
+      auto parsePart = [](std::string_view part, int32_t& lineOut, int32_t& spanOut) {
+        std::string p = ToLower(Trim(part));
+        if (p.rfind("span", 0) == 0) {
+          std::string rest = Trim(std::string_view(p).substr(4));
+          int32_t n = static_cast<int32_t>(std::strtol(rest.c_str(), nullptr, 10));
+          spanOut = std::max<int32_t>(1, n);
+        } else if (p != "auto" && !p.empty()) {
+          lineOut = static_cast<int32_t>(std::strtol(p.c_str(), nullptr, 10));
+        }
+      };
+      auto parts = cssparser::SplitTopLevel(lv, '/');
+      if (!parts.empty()) {
+        parsePart(parts[0], startLine, spanCount);
+      }
+      if (parts.size() >= 2) {
+        int32_t secondSpan = 0;
+        parsePart(parts[1], endLine, secondSpan);
+        if (secondSpan > 0) spanCount = secondSpan;
+      }
+    }
+    if (name == "grid-column") {
+      out.grid_column_start = startLine;
+      out.grid_column_end = endLine;
+      out.grid_column_span = spanCount;
+    } else {
+      out.grid_row_start = startLine;
+      out.grid_row_end = endLine;
+      out.grid_row_span = spanCount;
+    }
     return;
   }
 
@@ -1261,6 +1377,16 @@ void apply_property_to_computed(
         out.transform = values::animated::multiply_matrices(
             out.transform, values::animated::ComputedTransformOp::scale(sx, sy).m);
         out.has_transform = true;
+      } else if (fn == "scalex" && !args.empty()) {
+        float sx = std::strtof(Trim(args[0]).c_str(), nullptr);
+        out.transform = values::animated::multiply_matrices(
+            out.transform, values::animated::ComputedTransformOp::scale(sx, 1.0f).m);
+        out.has_transform = true;
+      } else if (fn == "scaley" && !args.empty()) {
+        float sy = std::strtof(Trim(args[0]).c_str(), nullptr);
+        out.transform = values::animated::multiply_matrices(
+            out.transform, values::animated::ComputedTransformOp::scale(1.0f, sy).m);
+        out.has_transform = true;
       } else if (fn == "rotate" && !args.empty()) {
         std::string a = Trim(args[0]);
         float deg = std::strtof(a.c_str(), nullptr);
@@ -1270,6 +1396,32 @@ void apply_property_to_computed(
         }
         out.transform = values::animated::multiply_matrices(
             out.transform, values::animated::ComputedTransformOp::rotate_z(rad).m);
+        out.has_transform = true;
+      } else if ((fn == "skew" || fn == "skewx" || fn == "skewy") && !args.empty()) {
+        auto toRad = [](std::string_view s) {
+          std::string a = Trim(s);
+          float deg = std::strtof(a.c_str(), nullptr);
+          if (a.find("rad") != std::string::npos && a.find("grad") == std::string::npos) {
+            return deg;
+          }
+          return deg * (3.14159265358979323846f / 180.0f);
+        };
+        float rx = (fn == "skewy") ? 0.0f : toRad(args[0]);
+        float ry = (fn == "skewy") ? toRad(args[0])
+                                   : (fn == "skew" && args.size() >= 2 ? toRad(args[1]) : 0.0f);
+        out.transform = values::animated::multiply_matrices(
+            out.transform, values::animated::ComputedTransformOp::skew(rx, ry).m);
+        out.has_transform = true;
+      } else if (fn == "matrix" && args.size() >= 6) {
+        float ma = std::strtof(Trim(args[0]).c_str(), nullptr);
+        float mb = std::strtof(Trim(args[1]).c_str(), nullptr);
+        float mc = std::strtof(Trim(args[2]).c_str(), nullptr);
+        float md = std::strtof(Trim(args[3]).c_str(), nullptr);
+        float me = std::strtof(Trim(args[4]).c_str(), nullptr);
+        float mf = std::strtof(Trim(args[5]).c_str(), nullptr);
+        out.transform = values::animated::multiply_matrices(
+            out.transform,
+            values::animated::ComputedTransformOp::matrix2d(ma, mb, mc, md, me, mf).m);
         out.has_transform = true;
       }
     }
