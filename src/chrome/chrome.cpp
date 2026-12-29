@@ -647,8 +647,8 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
   // Сохраняем Set-Cookie в CookieService и собираем заголовки ответа для кэша
   network::cache::HeaderList respHeaderList;
   for (const auto& entry : httpResp.headers.Entries()) {
-    respHeaderList.emplace_back(entry.header.Name(), entry.value);
-    if (ToLowerAscii(entry.header.Name()) == "set-cookie") {
+    respHeaderList.emplace_back(entry.header.str(), entry.value);
+    if (ToLowerAscii(entry.header.str()) == "set-cookie") {
       std::istringstream iss(entry.value);
       std::string line;
       while (std::getline(iss, line)) {
