@@ -408,14 +408,28 @@ void UiTabStrip::paint(webrender::DisplayListBuilder& dl) const {
   float x = bounds.x + 6.0f;
   float tabW = std::min(200.0f, std::max(80.0f, (bounds.width - 48.0f) /
                                                     std::max<size_t>(1, tabs.size())));
+  static const webrender::ColorF kContainerColors[4] = {
+      webrender::ColorF::fromU8(55, 173, 255),   // Personal (синий)
+      webrender::ColorF::fromU8(255, 159, 0),    // Work (оранжевый)
+      webrender::ColorF::fromU8(81, 205, 0),     // Banking (зелёный)
+      webrender::ColorF::fromU8(255, 74, 217),   // Shopping (розовый)
+  };
   for (const auto& t : tabs) {
-    auto bg = t.active ? webrender::ColorF::fromU8(66, 65, 77)
-                       : webrender::ColorF::fromU8(38, 37, 46);
+    auto bg = t.isPrivate
+                  ? (t.active ? webrender::ColorF::fromU8(116, 48, 178)
+                              : webrender::ColorF::fromU8(74, 34, 114))
+                  : (t.active ? webrender::ColorF::fromU8(66, 65, 77)
+                              : webrender::ColorF::fromU8(38, 37, 46));
     webrender::LayoutRect tr{x, bounds.y + 4.0f, tabW - 4.0f, bounds.height - 6.0f};
     dl.pushRect(tr, bg, {6.0f, 6.0f, 0.0f, 0.0f});
+    if (t.containerId > 0) {
+      auto accent = kContainerColors[(t.containerId - 1) % 4];
+      dl.pushRect({tr.x + 4.0f, tr.y, std::max(1.0f, tr.width - 8.0f), 3.0f}, accent);
+    }
+    std::string label = t.title.empty() ? "New Tab" : t.title;
+    if (t.isPrivate) label = "[P] " + label;
     dl.pushClip({tr.x + 6.0f, tr.y, std::max(1.0f, tr.width - 28.0f), tr.height});
-    dl.pushText({tr.x + 8.0f, tr.y + 7.0f},
-                t.title.empty() ? "New Tab" : t.title, 12.0f,
+    dl.pushText({tr.x + 8.0f, tr.y + 7.0f}, label, 12.0f,
                 webrender::ColorF::white());
     dl.popClip();
     // Кнопка закрытия 'x'

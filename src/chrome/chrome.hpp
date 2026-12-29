@@ -266,6 +266,7 @@ class BrowserTab {
   // Интерактивность: клик (фокус + переход по <a>), движение мыши (:hover), прокрутка, анимации.
   std::optional<std::string> handleClick(float x, float y);
   bool handleMouseMove(float x, float y);
+  const std::string& hoveredLinkUrl() const noexcept { return mHoveredLinkUrl; }
   size_t tickAnimations(float elapsedSeconds);
   size_t tickTransitions(float elapsedSeconds);
   void scrollBy(float dx, float dy);
@@ -335,6 +336,7 @@ class BrowserTab {
   js::FetchHandler mFetchHandler;
   js::PermissionQueryFn mPermissionQueryHandler;
   FindInPageController mFinder;
+  std::string mHoveredLinkUrl;
 };
 
 class BrowserEngine {
@@ -404,6 +406,14 @@ class BrowserEngine {
   }
   const std::vector<NetworkLogEntry>& networkLog() const noexcept { return mNetworkLog; }
   std::unordered_map<std::string, std::string>& preferences() noexcept { return mPrefs; }
+  const std::unordered_map<std::string, std::string>& preferences() const noexcept {
+    return mPrefs;
+  }
+  void setProxyConfig(const network::http::ProxyConfig& proxy) {
+    auto opts = mHttpClient.Options();
+    opts.proxy = proxy;
+    mHttpClient.SetOptions(opts);
+  }
   platform::Preferences& libpref() noexcept { return mLibPref; }
   const platform::Preferences& libpref() const noexcept { return mLibPref; }
 
@@ -481,6 +491,17 @@ class BrowserChromeWindow {
   BrowserEngine& engine() noexcept { return mEngine; }
   widget::PlatformWindow& platformWindow() noexcept { return *mWindow; }
 
+  // Интерактивные функции Firefox Chrome UI (Find-in-Page, Reader Mode, PDF, Status Bar).
+  void openFindBar();
+  void closeFindBar();
+  bool isFindBarVisible() const noexcept { return mFindBarVisible; }
+  std::string findQuery() const { return mFindInput.text; }
+  std::string findStatusText() const;
+  bool toggleReaderMode();
+  bool isReaderModeActive() const noexcept { return mReaderModeActive; }
+  bool exportActiveTabPdf(const std::string& path) const;
+  std::string statusBarText() const;
+
   void renderFrame();
   bool stepEvents();
 
@@ -502,6 +523,11 @@ class BrowserChromeWindow {
   widget::UiButton mFwdBtn;
   widget::UiButton mReloadBtn;
   widget::UiTextInput mUrlBar;
+  widget::UiTextInput mFindInput;
+  bool mFindBarVisible{false};
+  bool mReaderModeActive{false};
+  std::string mReaderOriginUrl;
+  std::string mReaderOriginHtml;
 };
 
 }  // namespace chrome

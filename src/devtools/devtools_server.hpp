@@ -80,6 +80,35 @@ std::string FrameRdpPacket(std::string_view jsonPayload);
 bool UnframeRdpPacket(std::string_view framed, std::string& outJson,
                       size_t* bytesConsumed = nullptr);
 
+// Состояние отладчика JavaScript (аналог devtools/server/actors/thread.js).
+struct DebuggerBreakpoint {
+  uint32_t id{0};
+  std::string sourceId;
+  int line{1};
+  std::string condition;
+  uint32_t hitCount{0};
+};
+
+struct DebuggerFrame {
+  int index{0};
+  std::string sourceId;
+  int line{1};
+  std::string functionName{"<global>"};
+  std::string sourceText;
+};
+
+struct DebuggerState {
+  bool paused{false};
+  std::string pauseReason;
+  std::string activeSourceId;
+  int currentLine{0};
+  std::vector<std::string> pendingLines;
+  size_t nextLineIndex{0};
+  uint32_t nextBreakpointId{1};
+  std::vector<DebuggerBreakpoint> breakpoints;
+  std::vector<DebuggerFrame> frames;
+};
+
 // Сервер DevTools RDP с набором акторов поверх BrowserEngine.
 class DevToolsServer {
  public:
@@ -106,9 +135,15 @@ class DevToolsServer {
   std::string HandleNetwork(const std::string& type);
   std::string HandleStorage(const std::string& type, chrome::BrowserTab* tab);
   std::string HandleProfiler(const std::string& type);
+  std::string HandleDebugger(const std::string& type, js::Runtime& rt,
+                             js::JsObject* req, chrome::BrowserTab* tab);
+  std::string HandleStyleEditor(const std::string& type, js::Runtime& rt,
+                                js::JsObject* req, chrome::BrowserTab* tab);
+  std::string HandleMemory(const std::string& type, chrome::BrowserTab* tab);
 
   chrome::BrowserEngine& mEngine;
   PerformanceProfiler mProfiler;
+  DebuggerState mDebugger;
 };
 
 // Сетевой TCP-сервер Firefox Remote Debugging Protocol (аналог nsIServerSocket +

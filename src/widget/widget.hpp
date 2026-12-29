@@ -174,6 +174,8 @@ struct TabVisualItem {
   std::string title;
   bool active{false};
   bool loading{false};
+  bool isPrivate{false};
+  uint32_t containerId{0};
 };
 
 class UiTabStrip : public UiWidget {

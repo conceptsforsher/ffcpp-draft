@@ -756,11 +756,23 @@ std::optional<std::string> BrowserTab::handleClick(float x, float y) {
 
 bool BrowserTab::handleMouseMove(float x, float y) {
   dom::Element* hit = mPresShell.hitTest(x, y, mCompositor.apz().scrollOffset());
+  std::string linkHref;
+  for (dom::Node* cur = hit; cur != nullptr; cur = cur->parentNode()) {
+    if (cur->nodeType() == dom::NodeType::Element) {
+      auto* el = static_cast<dom::Element*>(cur);
+      if (el->localName() == "a" && el->hasAttribute("href")) {
+        linkHref = el->getAttribute("href");
+        break;
+      }
+    }
+  }
+  bool linkChanged = (linkHref != mHoveredLinkUrl);
+  mHoveredLinkUrl = std::move(linkHref);
   if (mWindow.document().setHoveredElement(hit)) {
     updateAndRender();
     return true;
   }
-  return false;
+  return linkChanged;
 }
 
 size_t BrowserTab::tickAnimations(float elapsedSeconds) {
@@ -2049,14 +2061,31 @@ BrowserChromeWindow::BrowserChromeWindow(int width, int height,
   mFwdBtn.label = ">";
   mReloadBtn.label = "R";
   mUrlBar.placeholder = "Enter URL or about:home ...";
+  mFindInput.placeholder = "Find in page...";
+  mFindInput.visible = false;
 
   mBackBtn.onClick = [this]() { mEngine.goBack(); SyncChromeState(); };
   mFwdBtn.onClick = [this]() { mEngine.goForward(); SyncChromeState(); };
   mReloadBtn.onClick = [this]() { mEngine.reload(); SyncChromeState(); };
   mUrlBar.onSubmit = [this](const std::string& url) {
+    mReaderModeActive = false;
     mEngine.navigate(url);
     mUrlBar.focused = false;
     SyncChromeState();
+  };
+  mFindInput.onChange = [this](const std::string& q) {
+    if (auto* act = mEngine.activeTab()) {
+      act->findInPageDetailed(q);
+    }
+  };
+  mFindInput.onSubmit = [this](const std::string& q) {
+    if (auto* act = mEngine.activeTab()) {
+      if (act->finder().matches().empty() && !q.empty()) {
+        act->findInPageDetailed(q);
+      } else {
+        act->finder().nextMatch();
+      }
+    }
   };
   mTabStrip.onSelectTab = [this](uint64_t id) {
     mEngine.selectTab(id);
@@ -2081,20 +2110,85 @@ void BrowserChromeWindow::LayoutChromeWidgets() {
   mFwdBtn.bounds = {42.0f, 40.0f, 30.0f, 30.0f};
   mReloadBtn.bounds = {76.0f, 40.0f, 30.0f, 30.0f};
   mUrlBar.bounds = {114.0f, 40.0f, std::max(100.0f, static_cast<float>(mWidth) - 124.0f), 30.0f};
+  mFindInput.bounds = {12.0f, static_cast<float>(mHeight) - 34.0f,
+                       std::min(320.0f, static_cast<float>(mWidth) - 140.0f), 26.0f};
 }
 
 void BrowserChromeWindow::SyncChromeState() {
   mTabStrip.tabs.clear();
   BrowserTab* active = mEngine.activeTab();
   for (const auto& t : mEngine.tabs()) {
-    mTabStrip.tabs.push_back({t->id(), t->title(), t.get() == active, false});
+    mTabStrip.tabs.push_back(
+        {t->id(), t->title(), t.get() == active, false, t->isPrivate(), t->userContextId()});
   }
   if (active) {
     if (!mUrlBar.focused) mUrlBar.setText(active->url());
     mBackBtn.enabled = active->window().history.canGoBack();
     mFwdBtn.enabled = active->window().history.canGoForward();
-    if (mWindow) mWindow->setTitle(active->title() + " — Firefox C++");
+    if (mWindow) {
+      std::string prefix = active->isPrivate() ? "[Private] " : "";
+      mWindow->setTitle(prefix + active->title() + " — Firefox C++");
+    }
   }
+}
+
+void BrowserChromeWindow::openFindBar() {
+  mFindBarVisible = true;
+  mFindInput.visible = true;
+  mFindInput.focused = true;
+  mUrlBar.focused = false;
+  if (auto* act = mEngine.activeTab(); act && !mFindInput.text.empty()) {
+    act->findInPageDetailed(mFindInput.text);
+  }
+}
+
+void BrowserChromeWindow::closeFindBar() {
+  mFindBarVisible = false;
+  mFindInput.visible = false;
+  mFindInput.focused = false;
+  if (auto* act = mEngine.activeTab()) {
+    act->finder().clear();
+  }
+}
+
+std::string BrowserChromeWindow::findStatusText() const {
+  const BrowserTab* act = mEngine.activeTab();
+  if (!act || mFindInput.text.empty()) return "";
+  size_t total = act->finder().matches().size();
+  if (total == 0) return "Phrase not found";
+  return std::to_string(act->finder().currentIndex() + 1) + " of " + std::to_string(total);
+}
+
+bool BrowserChromeWindow::toggleReaderMode() {
+  BrowserTab* act = mEngine.activeTab();
+  if (!act) return false;
+  if (!mReaderModeActive) {
+    auto art = act->extractReaderArticle();
+    if (!art.isReadable && art.textContent.empty()) return false;
+    mReaderOriginUrl = act->url();
+    mReaderOriginHtml = act->dumpDom();
+    std::string html = ReaderModeExtractor::renderAboutReaderHtml(art, mReaderOriginUrl);
+    act->loadHtml(html, "about:reader?url=" + mReaderOriginUrl, {}, false);
+    mReaderModeActive = true;
+    SyncChromeState();
+    return true;
+  }
+  if (!mReaderOriginHtml.empty()) {
+    act->loadHtml(mReaderOriginHtml, mReaderOriginUrl, {}, false);
+  }
+  mReaderModeActive = false;
+  SyncChromeState();
+  return true;
+}
+
+bool BrowserChromeWindow::exportActiveTabPdf(const std::string& path) const {
+  const BrowserTab* act = mEngine.activeTab();
+  return act && act->exportPdf(path);
+}
+
+std::string BrowserChromeWindow::statusBarText() const {
+  const BrowserTab* act = mEngine.activeTab();
+  return act ? act->hoveredLinkUrl() : "";
 }
 
 bool BrowserChromeWindow::open(std::string_view title) {
@@ -2142,6 +2236,42 @@ void BrowserChromeWindow::renderFrame() {
          static_cast<float>(contentFb.height())},
         contentFb.data(), contentFb.width(), contentFb.height(), {}, 1.0f, {});
   }
+
+  // Нижняя наложенная панель Find-in-Page (Ctrl+F) или статус-бар ссылки при наведении
+  if (mFindBarVisible) {
+    const int barH = 40;
+    webrender::DisplayListBuilder fdl({0, 2}, {static_cast<float>(mWidth), static_cast<float>(barH)});
+    fdl.pushRect({0, 0, static_cast<float>(mWidth), static_cast<float>(barH)},
+                 webrender::ColorF::fromU8(43, 42, 51));
+    widget::UiTextInput localFind = mFindInput;
+    localFind.bounds = {12.0f, 7.0f, std::min(320.0f, static_cast<float>(mWidth) - 180.0f), 26.0f};
+    localFind.paint(fdl);
+    std::string st = findStatusText();
+    if (!st.empty()) {
+      fdl.pushText({localFind.bounds.right() + 12.0f, 13.0f}, st, 12.0f,
+                   webrender::ColorF::fromU8(220, 220, 235));
+    }
+    webrender::swgl::Framebuffer findFb(mWidth, barH);
+    mChromeRenderer.render(fdl.finalize(1), findFb, webrender::ColorF::fromU8(43, 42, 51));
+    webrender::swgl::BlitRgba(
+        mWindowFb,
+        {0, static_cast<float>(mHeight - barH), static_cast<float>(mWidth), static_cast<float>(barH)},
+        findFb.data(), findFb.width(), findFb.height(), {}, 1.0f, {});
+  } else if (std::string hoverUrl = statusBarText(); !hoverUrl.empty()) {
+    const int sbH = 22;
+    const int sbW = std::min(mWidth, std::max(120, static_cast<int>(hoverUrl.size() * 8 + 20)));
+    webrender::DisplayListBuilder sdl({0, 3}, {static_cast<float>(sbW), static_cast<float>(sbH)});
+    sdl.pushRect({0, 0, static_cast<float>(sbW), static_cast<float>(sbH)},
+                 webrender::ColorF::fromU8(34, 34, 42));
+    sdl.pushText({6.0f, 5.0f}, hoverUrl, 11.0f, webrender::ColorF::fromU8(215, 215, 230));
+    webrender::swgl::Framebuffer sbFb(sbW, sbH);
+    mChromeRenderer.render(sdl.finalize(1), sbFb, webrender::ColorF::fromU8(34, 34, 42));
+    webrender::swgl::BlitRgba(
+        mWindowFb,
+        {0, static_cast<float>(mHeight - sbH), static_cast<float>(sbW), static_cast<float>(sbH)},
+        sbFb.data(), sbFb.width(), sbFb.height(), {}, 0.95f, {});
+  }
+
   if (mWindow) mWindow->present(mWindowFb);
 }
 
@@ -2171,9 +2301,23 @@ void BrowserChromeWindow::HandleMouse(const widget::MouseEvent& ev) {
 }
 
 void BrowserChromeWindow::HandleKey(const widget::KeyEvent& ev) {
-  // Стандартные горячие клавиши Mozilla Firefox (Ctrl+T/W/L/R/+/-/0, Alt+Left/Right)
+  // Стандартные горячие клавиши Mozilla Firefox (Ctrl+T/W/L/R/F/P/Shift+P/Alt+R/+/-/0, Alt+Left/Right)
   if (ev.pressed && ev.ctrl && ev.code == widget::KeyCode::Character && !ev.text.empty()) {
     char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ev.text[0])));
+    if (ch == 'f') {
+      openFindBar();
+      return;
+    }
+    if (ch == 'p' && ev.shift) {
+      mEngine.openPrivateTab("about:privatebrowsing");
+      mUrlBar.focused = true;
+      SyncChromeState();
+      return;
+    }
+    if (ch == 'r' && ev.alt) {
+      toggleReaderMode();
+      return;
+    }
     if (ch == 't') {
       mEngine.openTab("about:home");
       mUrlBar.focused = true;
@@ -2227,6 +2371,18 @@ void BrowserChromeWindow::HandleKey(const widget::KeyEvent& ev) {
     mEngine.goForward();
     SyncChromeState();
     return;
+  }
+
+  if (mFindBarVisible) {
+    if (ev.pressed && ev.code == widget::KeyCode::Escape) {
+      closeFindBar();
+      return;
+    }
+    if (ev.pressed && ev.code == widget::KeyCode::Enter && ev.shift && mEngine.activeTab()) {
+      mEngine.activeTab()->finder().prevMatch();
+      return;
+    }
+    if (mFindInput.handleKey(ev)) return;
   }
 
   if (mUrlBar.handleKey(ev)) return;

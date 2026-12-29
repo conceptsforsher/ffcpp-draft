@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "chrome/chrome.hpp"
+#include "chrome/sync_engine.hpp"
 #include "devtools/devtools_server.hpp"
 #include "dom/dom.hpp"
 #include "dom/html_parser.hpp"
@@ -455,6 +456,18 @@ void FuzzNetworkSecurityAndStorage() {
   }
   security::PermissionsPolicy ppFuzz;
   ppFuzz.parseHeader("camera=(self \"not-a-url\"), =(), broken(((");
+
+  // Фаззинг Wave H: Firefox Sync E2EE JSON + DevTools Debugger/StyleEditor/Memory на битых пакетах
+  for (const char* badSync : {"", "{}", "[null, {\"id\":\"x\",\"collection\":\"bookmarks\",\"iv\":\"!!!\",\"ct\":\"!!!\",\"tag\":\"!!!\"}]"} ) {
+    auto envs = chrome::sync::ParseEnvelopesJson(badSync);
+    auto k = chrome::sync::SyncKeyBundle::deriveFromCredentials("fuzz@test", "pw", 100);
+    if (k) {
+      for (const auto& e : envs) (void)chrome::sync::DecryptSyncRecord(*k, e);
+    }
+  }
+  (void)rdp.handleJsonPacket(R"({"to":"debugger","type":"stepOver"})");
+  (void)rdp.handleJsonPacket(R"({"to":"styleEditor","type":"updateStyleSheet","index":999,"text":"x"})");
+  (void)rdp.handleJsonPacket(R"({"to":"memory","type":"forceGC"})");
   EXPECT_TRUE(true);
 }
 

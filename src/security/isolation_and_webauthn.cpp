@@ -99,7 +99,7 @@ CrossOriginResourcePolicy ParseCorpHeader(std::string_view headerValue) {
 }
 
 std::string ExtractSiteKey(const Origin& origin) {
-  if (origin.isOpaque()) return "";
+  if (origin.opaque) return "";
   std::string h = ToLowerAscii(origin.host);
   if (!h.empty() && h.back() == '.') h.pop_back();
   // IPv4/IPv6/localhost возвращаем целиком
@@ -143,14 +143,14 @@ std::string ExtractSiteKey(const Origin& origin) {
 }
 
 bool IsSameSiteOrigin(const Origin& a, const Origin& b) {
-  if (a.isOpaque() || b.isOpaque()) return false;
+  if (a.opaque || b.opaque) return false;
   return ExtractSiteKey(a) == ExtractSiteKey(b);
 }
 
 bool CrossOriginIsolationState::allowsSubresource(
     const Origin& documentOrigin, const Origin& resourceOrigin,
     CrossOriginResourcePolicy resourceCorp, bool hasValidCors) const {
-  bool sameOrigin = documentOrigin.sameOrigin(resourceOrigin);
+  bool sameOrigin = documentOrigin.isSameOrigin(resourceOrigin);
   if (sameOrigin) return true;
 
   // 1. Явный CORP-заголовок ресурса проверяется всегда (даже без COEP)
@@ -184,7 +184,7 @@ bool CrossOriginIsolationState::shouldSwapBrowsingContextGroup(
     return false;
   }
   if (currentCoop != nextCoop) return true;
-  return !currentOrigin.sameOrigin(nextOrigin);
+  return !currentOrigin.isSameOrigin(nextOrigin);
 }
 
 //-----------------------------------------------------------------------------
@@ -259,11 +259,11 @@ bool PermissionsPolicy::isFeatureAllowed(std::string_view feature,
   auto it = mDirectives.find(ToLowerAscii(feature));
   if (it == mDirectives.end()) {
     // По умолчанию (W3C Permissions Policy): большинство мощных фич разрешены для self
-    return documentOrigin.sameOrigin(targetOrigin);
+    return documentOrigin.isSameOrigin(targetOrigin);
   }
   const auto& dir = it->second;
   if (dir.allowAll) return true;
-  if (dir.allowSelf && documentOrigin.sameOrigin(targetOrigin)) return true;
+  if (dir.allowSelf && documentOrigin.isSameOrigin(targetOrigin)) return true;
   std::string targetSer = targetOrigin.serialize();
   for (const auto& allowed : dir.allowedOrigins) {
     if (allowed == targetSer) return true;

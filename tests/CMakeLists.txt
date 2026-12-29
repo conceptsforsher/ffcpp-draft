@@ -135,3 +135,7 @@ add_test(NAME css_modern_dom_platform_test COMMAND css_modern_dom_platform_test)
 add_executable(security_proxy_wasm_media_test security_proxy_wasm_media_test.cpp)
 target_link_libraries(security_proxy_wasm_media_test PRIVATE chrome security network wasm media)
 add_test(NAME security_proxy_wasm_media_test COMMAND security_proxy_wasm_media_test)
+
+add_executable(devtools_sync_ui_e2e_test devtools_sync_ui_e2e_test.cpp)
+target_link_libraries(devtools_sync_ui_e2e_test PRIVATE chrome devtools network)
+add_test(NAME devtools_sync_ui_e2e_test COMMAND devtools_sync_ui_e2e_test)
