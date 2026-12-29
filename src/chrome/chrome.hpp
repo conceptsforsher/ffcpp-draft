@@ -1,0 +1,292 @@
+/* MPL 2.0 - chrome/chrome
+ *
+ * Верхний слой браузера Firefox Chrome (архитектурный аналог browser/components/,
+ * toolkit/components/places/, toolkit/components/antitracking/, devtools/):
+ *   - PlacesDatabase (закладки, история, визиты, алгоритм frecency, AwesomeBar)
+ *   - TrackingProtection & PermissionManager
+ *   - DevToolsInspector (DOM, Box Model, Computed Styles, Console, Network Log)
+ *   - Встроенные страницы about:home, about:blank, about:version, about:networking, about:config, about:memory
+ *   - BrowserTab, BrowserEngine (TabBrowser + SessionStore JSON) — полный конвейер
+ *     Necko HTTP/Cookie/Cache -> HTML5 DOM -> JS -> Stylo -> Layout -> Compositor/WebRender
+ *   - BrowserChromeWindow (панель вкладок + адресная строка + навигация + контент)
+ */
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "compositor/compositor.hpp"
+#include "dom/dom.hpp"
+#include "dom/html_parser.hpp"
+#include "js/dom_bridge.hpp"
+#include "js/vm.hpp"
+#include "layout/layout_engine.hpp"
+#include "network/cache/http_cache.hpp"
+#include "network/cookie/cookie_service.hpp"
+#include "network/http/http_client.hpp"
+#include "style/stylist.hpp"
+#include "widget/widget.hpp"
+
+namespace chrome {
+
+//-----------------------------------------------------------------------------
+// PlacesDatabase (закладки, история, frecency, AwesomeBar)
+//-----------------------------------------------------------------------------
+
+struct BookmarkEntry {
+  uint64_t id{0};
+  std::string title;
+  std::string url;
+  std::string folder{"Bookmarks Toolbar"};
+  std::vector<std::string> tags;
+  int64_t createdAtSec{0};
+};
+
+struct HistoryEntry {
+  std::string url;
+  std::string title;
+  uint32_t visitCount{0};
+  int64_t lastVisitSec{0};
+  double frecency{0.0};
+};
+
+struct UrlbarSuggestion {
+  std::string url;
+  std::string title;
+  std::string source;  // "history", "bookmark", "about"
+  double score{0.0};
+};
+
+class PlacesDatabase {
+ public:
+  uint64_t addBookmark(std::string title, std::string url,
+                       std::string folder = "Bookmarks Toolbar",
+                       std::vector<std::string> tags = {});
+  bool removeBookmark(uint64_t id);
+  std::vector<BookmarkEntry> bookmarksInFolder(std::string_view folder) const;
+  const std::vector<BookmarkEntry>& allBookmarks() const noexcept { return mBookmarks; }
+
+  void recordVisit(std::string_view url, std::string_view title,
+                   int64_t nowSec = 0, bool typed = false);
+  std::vector<HistoryEntry> topSites(size_t limit = 8) const;
+  const std::unordered_map<std::string, HistoryEntry>& history() const noexcept {
+    return mHistory;
+  }
+
+  // Автодополнение AwesomeBar с ранжированием по frecency.
+  std::vector<UrlbarSuggestion> autocomplete(std::string_view query,
+                                             size_t limit = 8) const;
+
+ private:
+  uint64_t mNextBookmarkId{1};
+  std::vector<BookmarkEntry> mBookmarks;
+  std::unordered_map<std::string, HistoryEntry> mHistory;
+};
+
+//-----------------------------------------------------------------------------
+// TrackingProtection, PermissionManager, NetworkLog, DevTools
+//-----------------------------------------------------------------------------
+
+class TrackingProtection {
+ public:
+  TrackingProtection();
+  bool enabled{true};
+  bool shouldBlock(std::string_view url, std::string_view firstPartyHost = "") const;
+  void addBlockedDomain(std::string domain);
+  uint64_t blockedCount() const noexcept { return mBlockedCount; }
+
+ private:
+  std::vector<std::string> mBlocklist;
+  mutable uint64_t mBlockedCount{0};
+};
+
+enum class PermissionState : uint8_t { Prompt = 0, Allow, Deny };
+
+class PermissionManager {
+ public:
+  void set(std::string_view origin, std::string_view permission, PermissionState state);
+  PermissionState get(std::string_view origin, std::string_view permission) const;
+
+ private:
+  std::unordered_map<std::string, PermissionState> mPerms;
+};
+
+struct NetworkLogEntry {
+  std::string method{"GET"};
+  std::string url;
+  uint16_t status{0};
+  size_t bytesReceived{0};
+  bool fromCache{false};
+  bool blockedByTracker{false};
+  double durationMs{0.0};
+};
+
+//-----------------------------------------------------------------------------
+// Вкладка браузера (BrowserTab) и контроллер (BrowserEngine)
+//-----------------------------------------------------------------------------
+
+struct NavigationResult {
+  bool ok{false};
+  uint16_t httpStatus{0};
+  std::string finalUrl;
+  std::string title;
+  std::string error;
+};
+
+class BrowserTab {
+ public:
+  BrowserTab(uint64_t id, int width, int height);
+
+  uint64_t id() const noexcept { return mId; }
+  const std::string& url() const noexcept { return mWindow.document().url; }
+  std::string title() const { return mWindow.document().title(); }
+
+  void resize(int width, int height);
+  void loadHtml(std::string_view html, std::string_view url,
+                const std::vector<std::string>& extraCss = {},
+                bool executeScripts = true);
+
+  // Пересчёт стилей, раскладки и композитинг кадра в Swapchain.
+  compositor::CompositeResult updateAndRender();
+
+  // Выполнение произвольного JS в контексте вкладки с обновлением экрана.
+  js::EvalResult evalJs(std::string_view code, bool rerender = true);
+
+  // Интерактивность: клик (включая переход по <a>), прокрутка, поиск на странице.
+  std::optional<std::string> handleClick(float x, float y);
+  void scrollBy(float dx, float dy);
+  size_t findInPage(std::string_view needle) const;
+
+  // Инспекция (DevTools / --dump-dom / --screenshot).
+  std::string dumpDom() const;
+  std::string inspectBoxModel(std::string_view selector) const;
+  bool saveScreenshotPng(const std::string& path) const;
+  bool saveScreenshotPpm(const std::string& path) const;
+
+  dom::Window& window() noexcept { return mWindow; }
+  const dom::Window& window() const noexcept { return mWindow; }
+  layout::PresShell& presShell() noexcept { return mPresShell; }
+  const layout::PresShell& presShell() const noexcept { return mPresShell; }
+  compositor::CompositorBridge& compositor() noexcept { return mCompositor; }
+  const compositor::CompositorBridge& compositor() const noexcept { return mCompositor; }
+  const webrender::swgl::Framebuffer& framebuffer() const noexcept {
+    return mCompositor.frontBuffer();
+  }
+
+ private:
+  uint64_t mId{0};
+  int mWidth{1280};
+  int mHeight{720};
+  dom::Window mWindow;
+  std::unique_ptr<js::Runtime> mJsRuntime;
+  std::unique_ptr<js::DomBridge> mDomBridge;
+  style::Stylist mStylist;
+  layout::PresShell mPresShell;
+  compositor::CompositorBridge mCompositor;
+};
+
+class BrowserEngine {
+ public:
+  BrowserEngine(int viewportW = 1280, int viewportH = 720);
+
+  // Управление вкладками (TabBrowser).
+  BrowserTab* openTab(std::string_view initialUrl = "about:home");
+  bool closeTab(uint64_t tabId);
+  bool selectTab(uint64_t tabId);
+  BrowserTab* activeTab() noexcept;
+  const BrowserTab* activeTab() const noexcept;
+  const std::vector<std::unique_ptr<BrowserTab>>& tabs() const noexcept { return mTabs; }
+
+  // Полная загрузка URL в активную или указанную вкладку (http/https/file/data/about).
+  NavigationResult navigate(std::string_view url, BrowserTab* targetTab = nullptr);
+  NavigationResult goBack(BrowserTab* targetTab = nullptr);
+  NavigationResult goForward(BrowserTab* targetTab = nullptr);
+  NavigationResult reload(BrowserTab* targetTab = nullptr);
+
+  void resize(int width, int height);
+
+  // SessionStore (сериализация и восстановление всех вкладок в JSON).
+  std::string saveSessionJson() const;
+  bool restoreSessionJson(std::string_view json);
+
+  // Генератор встроенных страниц about:*.
+  std::string renderAboutPage(std::string_view aboutUrl) const;
+
+  // Подсистемы браузера.
+  PlacesDatabase& places() noexcept { return mPlaces; }
+  const PlacesDatabase& places() const noexcept { return mPlaces; }
+  TrackingProtection& trackingProtection() noexcept { return mTracking; }
+  PermissionManager& permissions() noexcept { return mPermissions; }
+  network::cookie::CookieService& cookies() noexcept { return mCookies; }
+  network::cache::HttpCacheStorage& httpCache() noexcept { return mHttpCache; }
+  const std::vector<NetworkLogEntry>& networkLog() const noexcept { return mNetworkLog; }
+  std::unordered_map<std::string, std::string>& preferences() noexcept { return mPrefs; }
+
+ private:
+  std::string ResolveRelativeUrl(std::string_view baseUrl, std::string_view rel) const;
+  std::vector<std::string> FetchLinkedStylesheets(const dom::Document& doc,
+                                                  std::string_view baseUrl);
+
+  int mViewportW{1280};
+  int mViewportH{720};
+  uint64_t mNextTabId{1};
+  size_t mActiveIdx{0};
+  std::vector<std::unique_ptr<BrowserTab>> mTabs;
+
+  PlacesDatabase mPlaces;
+  TrackingProtection mTracking;
+  PermissionManager mPermissions;
+  network::cookie::CookieService mCookies;
+  network::cache::HttpCacheStorage mHttpCache;
+  network::http::HttpClient mHttpClient;
+  std::vector<NetworkLogEntry> mNetworkLog;
+  std::unordered_map<std::string, std::string> mPrefs;
+};
+
+//-----------------------------------------------------------------------------
+// BrowserChromeWindow — полноценное окно браузера (вкладки + URL bar + контент)
+//-----------------------------------------------------------------------------
+
+class BrowserChromeWindow {
+ public:
+  static constexpr int kChromeHeight = 76;
+
+  BrowserChromeWindow(int width = 1280, int height = 720,
+                      bool preferHeadless = false);
+
+  bool open(std::string_view title = "Firefox C++");
+  void close();
+  bool isOpen() const noexcept;
+
+  BrowserEngine& engine() noexcept { return mEngine; }
+  widget::PlatformWindow& platformWindow() noexcept { return *mWindow; }
+
+  void renderFrame();
+  bool stepEvents();
+
+ private:
+  void LayoutChromeWidgets();
+  void SyncChromeState();
+  void HandleMouse(const widget::MouseEvent& ev);
+  void HandleKey(const widget::KeyEvent& ev);
+
+  int mWidth{1280};
+  int mHeight{720};
+  BrowserEngine mEngine;
+  std::unique_ptr<widget::PlatformWindow> mWindow;
+  webrender::Renderer mChromeRenderer;
+  webrender::swgl::Framebuffer mWindowFb;
+
+  widget::UiTabStrip mTabStrip;
+  widget::UiButton mBackBtn;
+  widget::UiButton mFwdBtn;
+  widget::UiButton mReloadBtn;
+  widget::UiTextInput mUrlBar;
+};
+
+}  // namespace chrome

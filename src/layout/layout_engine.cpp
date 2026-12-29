@@ -567,7 +567,7 @@ void PresShell::LayoutFlex(LayoutBox& box, float containingW, float containingH,
         for (const auto& gc : it->children) {
           naturalW = std::max(naturalW, gc->marginBox().right() - it->contentBox.x);
         }
-        if (isRow && it->style.width.is_auto && naturalW > 0.0f) {
+        if (isRow && it->style.width.is_auto) {
           basis = naturalW + it->padding.left + it->padding.right +
                   it->border.left + it->border.right;
         } else {

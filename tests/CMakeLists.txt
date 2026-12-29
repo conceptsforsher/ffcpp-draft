@@ -43,3 +43,7 @@ add_test(NAME layout_test COMMAND layout_test)
 add_executable(compositor_ipc_widget_test compositor_ipc_widget_test.cpp)
 target_link_libraries(compositor_ipc_widget_test PRIVATE compositor ipc widget)
 add_test(NAME compositor_ipc_widget_test COMMAND compositor_ipc_widget_test)
+
+add_executable(browser_e2e_test browser_e2e_test.cpp)
+target_link_libraries(browser_e2e_test PRIVATE chrome)
+add_test(NAME browser_e2e_test COMMAND browser_e2e_test)

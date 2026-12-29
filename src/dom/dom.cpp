@@ -1025,6 +1025,7 @@ void Document::computeStyles(style::Stylist& stylist, bool loadDocumentStyles) {
   if (!root) return;
 
   if (loadDocumentStyles) {
+    stylist.install_default_ua_stylesheet();
     stylist.clear_author_stylesheets();
     for (const auto& css : externalStylesheets) {
       stylist.add_css(css, style::stylesheets::Origin::Author);

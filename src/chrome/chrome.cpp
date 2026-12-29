@@ -1,0 +1,889 @@
+/* MPL 2.0 - chrome/chrome
+ *
+ * Реализация PlacesDatabase, TrackingProtection, BrowserTab, BrowserEngine,
+ * встроенных страниц about:*, SessionStore и BrowserChromeWindow.
+ */
+#include "chrome/chrome.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <ctime>
+#include <fstream>
+#include <sstream>
+
+namespace chrome {
+
+namespace {
+
+int64_t NowEpochSec() {
+  return static_cast<int64_t>(std::time(nullptr));
+}
+
+std::string ToLowerAscii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+  return out;
+}
+
+std::string ExtractHost(std::string_view url) {
+  auto pos = url.find("://");
+  if (pos == std::string_view::npos) return "";
+  size_t start = pos + 3;
+  size_t end = url.find_first_of(":/?#", start);
+  return ToLowerAscii(url.substr(start, end == std::string_view::npos ? url.size() - start : end - start));
+}
+
+std::string ExtractPath(std::string_view url) {
+  auto pos = url.find("://");
+  if (pos == std::string_view::npos) return "/";
+  size_t slash = url.find('/', pos + 3);
+  if (slash == std::string_view::npos) return "/";
+  size_t q = url.find_first_of("?#", slash);
+  return std::string(url.substr(slash, q == std::string_view::npos ? url.size() - slash : q - slash));
+}
+
+std::string ExtractOrigin(std::string_view url) {
+  auto pos = url.find("://");
+  if (pos == std::string_view::npos) return std::string(url);
+  size_t slash = url.find('/', pos + 3);
+  return std::string(slash == std::string_view::npos ? url : url.substr(0, slash));
+}
+
+std::string ReadFileToString(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) return "";
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
+}  // namespace
+
+//-----------------------------------------------------------------------------
+// PlacesDatabase
+//-----------------------------------------------------------------------------
+
+uint64_t PlacesDatabase::addBookmark(std::string title, std::string url,
+                                     std::string folder,
+                                     std::vector<std::string> tags) {
+  uint64_t id = mNextBookmarkId++;
+  mBookmarks.push_back({id, std::move(title), std::move(url), std::move(folder),
+                        std::move(tags), NowEpochSec()});
+  return id;
+}
+
+bool PlacesDatabase::removeBookmark(uint64_t id) {
+  auto before = mBookmarks.size();
+  mBookmarks.erase(
+      std::remove_if(mBookmarks.begin(), mBookmarks.end(),
+                     [id](const BookmarkEntry& b) { return b.id == id; }),
+      mBookmarks.end());
+  return mBookmarks.size() != before;
+}
+
+std::vector<BookmarkEntry> PlacesDatabase::bookmarksInFolder(
+    std::string_view folder) const {
+  std::vector<BookmarkEntry> out;
+  for (const auto& b : mBookmarks) {
+    if (b.folder == folder) out.push_back(b);
+  }
+  return out;
+}
+
+void PlacesDatabase::recordVisit(std::string_view url, std::string_view title,
+                                 int64_t nowSec, bool typed) {
+  if (url.empty()) return;
+  if (nowSec == 0) nowSec = NowEpochSec();
+  auto& e = mHistory[std::string(url)];
+  e.url.assign(url);
+  if (!title.empty()) e.title.assign(title);
+  ++e.visitCount;
+  e.lastVisitSec = nowSec;
+  // Алгоритм frecency Firefox: вес типа визита * базовый бонус давности
+  double bonus = typed ? 200.0 : 100.0;
+  e.frecency = e.frecency * 0.9 + bonus;
+}
+
+std::vector<HistoryEntry> PlacesDatabase::topSites(size_t limit) const {
+  std::vector<HistoryEntry> all;
+  all.reserve(mHistory.size());
+  for (const auto& [_, e] : mHistory) all.push_back(e);
+  std::sort(all.begin(), all.end(),
+            [](const HistoryEntry& a, const HistoryEntry& b) {
+              return a.frecency > b.frecency;
+            });
+  if (all.size() > limit) all.resize(limit);
+  return all;
+}
+
+std::vector<UrlbarSuggestion> PlacesDatabase::autocomplete(
+    std::string_view query, size_t limit) const {
+  std::string q = ToLowerAscii(query);
+  std::vector<UrlbarSuggestion> out;
+
+  for (const auto& b : mBookmarks) {
+    if (q.empty() || ToLowerAscii(b.url).find(q) != std::string::npos ||
+        ToLowerAscii(b.title).find(q) != std::string::npos) {
+      out.push_back({b.url, b.title, "bookmark", 300.0});
+    }
+  }
+  for (const auto& [_, h] : mHistory) {
+    if (q.empty() || ToLowerAscii(h.url).find(q) != std::string::npos ||
+        ToLowerAscii(h.title).find(q) != std::string::npos) {
+      out.push_back({h.url, h.title, "history", h.frecency});
+    }
+  }
+  for (const char* about : {"about:home", "about:version", "about:networking",
+                            "about:config", "about:memory", "about:blank"}) {
+    std::string a(about);
+    if (!q.empty() && a.find(q) != std::string::npos) {
+      out.push_back({a, "Internal Page " + a, "about", 150.0});
+    }
+  }
+
+  std::sort(out.begin(), out.end(),
+            [](const UrlbarSuggestion& a, const UrlbarSuggestion& b) {
+              return a.score > b.score;
+            });
+  if (out.size() > limit) out.resize(limit);
+  return out;
+}
+
+//-----------------------------------------------------------------------------
+// TrackingProtection & PermissionManager
+//-----------------------------------------------------------------------------
+
+TrackingProtection::TrackingProtection() {
+  mBlocklist = {
+      "doubleclick.net",
+      "google-analytics.com",
+      "googletagmanager.com",
+      "adservice.google.com",
+      "connect.facebook.net",
+      "mc.yandex.ru",
+      "coinhive.com",
+      "tracker.example",
+  };
+}
+
+void TrackingProtection::addBlockedDomain(std::string domain) {
+  mBlocklist.push_back(ToLowerAscii(domain));
+}
+
+bool TrackingProtection::shouldBlock(std::string_view url,
+                                     std::string_view firstPartyHost) const {
+  if (!enabled) return false;
+  std::string host = ExtractHost(url);
+  if (host.empty()) return false;
+  if (!firstPartyHost.empty() && host == ToLowerAscii(firstPartyHost)) {
+    return false;
+  }
+  for (const auto& blk : mBlocklist) {
+    if (host == blk ||
+        (host.size() > blk.size() &&
+         host[host.size() - blk.size() - 1] == '.' &&
+         host.compare(host.size() - blk.size(), blk.size(), blk) == 0)) {
+      ++mBlockedCount;
+      return true;
+    }
+  }
+  return false;
+}
+
+void PermissionManager::set(std::string_view origin, std::string_view permission,
+                            PermissionState state) {
+  mPerms[std::string(origin) + "|" + std::string(permission)] = state;
+}
+
+PermissionState PermissionManager::get(std::string_view origin,
+                                       std::string_view permission) const {
+  auto it = mPerms.find(std::string(origin) + "|" + std::string(permission));
+  return it != mPerms.end() ? it->second : PermissionState::Prompt;
+}
+
+//-----------------------------------------------------------------------------
+// BrowserTab
+//-----------------------------------------------------------------------------
+
+BrowserTab::BrowserTab(uint64_t id, int width, int height)
+    : mId(id),
+      mWidth(std::max(1, width)),
+      mHeight(std::max(1, height)),
+      mCompositor(mWidth, mHeight) {
+  mWindow.innerWidth = mWidth;
+  mWindow.innerHeight = mHeight;
+}
+
+void BrowserTab::resize(int width, int height) {
+  mWidth = std::max(1, width);
+  mHeight = std::max(1, height);
+  mWindow.innerWidth = mWidth;
+  mWindow.innerHeight = mHeight;
+  mCompositor.resize(mWidth, mHeight);
+  updateAndRender();
+}
+
+void BrowserTab::loadHtml(std::string_view html, std::string_view url,
+                          const std::vector<std::string>& extraCss,
+                          bool executeScripts) {
+  auto doc = dom::ParseHtmlDocument(html, url);
+  doc->externalStylesheets = extraCss;
+  mWindow.consoleLogs.clear();
+  mWindow.setDocument(std::move(doc));
+
+  mJsRuntime = std::make_unique<js::Runtime>();
+  mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
+  if (executeScripts) {
+    mDomBridge->executeDocumentScripts(true);
+  }
+  mCompositor.apz().scrollTo(0.0f, 0.0f);
+  updateAndRender();
+}
+
+compositor::CompositeResult BrowserTab::updateAndRender() {
+  style::stylesheets::MediaEvaluationContext mctx;
+  mctx.viewport_width = static_cast<float>(mWidth);
+  mctx.viewport_height = static_cast<float>(mHeight);
+  mStylist.set_media_context(mctx);
+
+  mWindow.document().computeStyles(mStylist, true);
+  mPresShell.reflow(mWindow.document(), static_cast<float>(mWidth),
+                    static_cast<float>(mHeight));
+  return mCompositor.compositeFrame(mPresShell, webrender::ColorF::white());
+}
+
+js::EvalResult BrowserTab::evalJs(std::string_view code, bool rerender) {
+  if (!mJsRuntime) {
+    mJsRuntime = std::make_unique<js::Runtime>();
+    mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
+  }
+  auto res = mJsRuntime->evaluate(code);
+  mJsRuntime->runAllTimers();
+  mJsRuntime->drainMicrotasks();
+  if (rerender) updateAndRender();
+  return res;
+}
+
+std::optional<std::string> BrowserTab::handleClick(float x, float y) {
+  dom::Element* hit = mPresShell.hitTest(x, y, mCompositor.apz().scrollOffset());
+  if (!hit) return std::nullopt;
+
+  dom::Event clickEv("click", true, true);
+  clickEv.clientX = x;
+  clickEv.clientY = y;
+  bool notPrevented = hit->dispatchEvent(clickEv);
+  updateAndRender();
+
+  if (notPrevented) {
+    if (dom::Element* link = hit->closest("a[href]")) {
+      std::string href = link->getAttribute("href");
+      if (!href.empty()) return href;
+    }
+  }
+  return std::nullopt;
+}
+
+void BrowserTab::scrollBy(float dx, float dy) {
+  mCompositor.apz().scrollBy(dx, dy);
+  auto off = mCompositor.apz().scrollOffset();
+  mWindow.scrollTo(off.x, off.y);
+  mCompositor.compositeFrame(mPresShell, webrender::ColorF::white());
+}
+
+size_t BrowserTab::findInPage(std::string_view needle) const {
+  if (needle.empty()) return 0;
+  std::string text = ToLowerAscii(mWindow.document().textContent());
+  std::string q = ToLowerAscii(needle);
+  size_t count = 0;
+  size_t pos = 0;
+  while ((pos = text.find(q, pos)) != std::string::npos) {
+    ++count;
+    pos += q.size();
+  }
+  return count;
+}
+
+std::string BrowserTab::dumpDom() const {
+  return dom::SerializeHtml(mWindow.document(), true);
+}
+
+std::string BrowserTab::inspectBoxModel(std::string_view selector) const {
+  auto* doc = const_cast<dom::Document*>(&mWindow.document());
+  dom::Element* el = doc->querySelector(selector);
+  if (!el) return "{}";
+  const auto* box = mPresShell.findBoxForElement(el);
+  if (!box) return "{}";
+  std::ostringstream oss;
+  oss << "{\"tag\":\"" << el->localName()
+      << "\",\"x\":" << box->borderBox().x
+      << ",\"y\":" << box->borderBox().y
+      << ",\"width\":" << box->borderBox().width
+      << ",\"height\":" << box->borderBox().height
+      << ",\"contentWidth\":" << box->contentBox.width
+      << ",\"contentHeight\":" << box->contentBox.height
+      << ",\"color\":\"" << box->style.color.to_hex()
+      << "\",\"background\":\"" << box->style.background_color.to_hex()
+      << "\"}";
+  return oss.str();
+}
+
+bool BrowserTab::saveScreenshotPng(const std::string& path) const {
+  return webrender::swgl::SavePng(mCompositor.frontBuffer(), path);
+}
+
+bool BrowserTab::saveScreenshotPpm(const std::string& path) const {
+  return webrender::swgl::SavePpm(mCompositor.frontBuffer(), path);
+}
+
+//-----------------------------------------------------------------------------
+// BrowserEngine
+//-----------------------------------------------------------------------------
+
+BrowserEngine::BrowserEngine(int viewportW, int viewportH)
+    : mViewportW(std::max(1, viewportW)),
+      mViewportH(std::max(1, viewportH)),
+      mHttpCache(32U * 1024U * 1024U) {
+  mPrefs["browser.startup.homepage"] = "about:home";
+  mPrefs["privacy.trackingprotection.enabled"] = "true";
+  mPrefs["gfx.webrender.software"] = "true";
+  mPrefs["javascript.enabled"] = "true";
+  mPrefs["network.http.http2.enabled"] = "true";
+  mPrefs["network.http.http3.enabled"] = "true";
+
+  mPlaces.addBookmark("Firefox C++ Home", "about:home");
+  mPlaces.addBookmark("Engine Version", "about:version");
+  mPlaces.addBookmark("Networking Diagnostics", "about:networking");
+}
+
+BrowserTab* BrowserEngine::openTab(std::string_view initialUrl) {
+  auto tab = std::make_unique<BrowserTab>(mNextTabId++, mViewportW, mViewportH);
+  BrowserTab* raw = tab.get();
+  mTabs.push_back(std::move(tab));
+  mActiveIdx = mTabs.size() - 1;
+  if (!initialUrl.empty()) {
+    navigate(initialUrl, raw);
+  }
+  return raw;
+}
+
+bool BrowserEngine::closeTab(uint64_t tabId) {
+  for (size_t i = 0; i < mTabs.size(); ++i) {
+    if (mTabs[i]->id() == tabId) {
+      mTabs.erase(mTabs.begin() + static_cast<ptrdiff_t>(i));
+      if (mActiveIdx >= mTabs.size() && !mTabs.empty()) {
+        mActiveIdx = mTabs.size() - 1;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool BrowserEngine::selectTab(uint64_t tabId) {
+  for (size_t i = 0; i < mTabs.size(); ++i) {
+    if (mTabs[i]->id() == tabId) {
+      mActiveIdx = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+BrowserTab* BrowserEngine::activeTab() noexcept {
+  return mTabs.empty() ? nullptr : mTabs[mActiveIdx].get();
+}
+
+const BrowserTab* BrowserEngine::activeTab() const noexcept {
+  return mTabs.empty() ? nullptr : mTabs[mActiveIdx].get();
+}
+
+void BrowserEngine::resize(int width, int height) {
+  mViewportW = std::max(1, width);
+  mViewportH = std::max(1, height);
+  for (auto& t : mTabs) t->resize(mViewportW, mViewportH);
+}
+
+std::string BrowserEngine::ResolveRelativeUrl(std::string_view baseUrl,
+                                              std::string_view rel) const {
+  if (rel.find("://") != std::string_view::npos ||
+      rel.rfind("about:", 0) == 0 || rel.rfind("data:", 0) == 0) {
+    return std::string(rel);
+  }
+  std::string origin = ExtractOrigin(baseUrl);
+  if (!rel.empty() && rel[0] == '/') {
+    return origin + std::string(rel);
+  }
+  std::string path = ExtractPath(baseUrl);
+  auto slash = path.rfind('/');
+  std::string dir = (slash == std::string::npos) ? "/" : path.substr(0, slash + 1);
+  return origin + dir + std::string(rel);
+}
+
+std::vector<std::string> BrowserEngine::FetchLinkedStylesheets(
+    const dom::Document& doc, std::string_view baseUrl) {
+  std::vector<std::string> sheets;
+  auto* mutableDoc = const_cast<dom::Document*>(&doc);
+  std::string firstHost = ExtractHost(baseUrl);
+
+  for (dom::Element* link : mutableDoc->getElementsByTagName("link")) {
+    if (ToLowerAscii(link->getAttribute("rel")) != "stylesheet") continue;
+    std::string href = link->getAttribute("href");
+    if (href.empty()) continue;
+    std::string fullUrl = ResolveRelativeUrl(baseUrl, href);
+    if (mTracking.shouldBlock(fullUrl, firstHost)) {
+      mNetworkLog.push_back({"GET", fullUrl, 0, 0, false, true, 0.0});
+      continue;
+    }
+    if (fullUrl.rfind("http://", 0) == 0 || fullUrl.rfind("https://", 0) == 0) {
+      auto resp = mHttpClient.Get(fullUrl);
+      mNetworkLog.push_back({"GET", fullUrl, resp.statusCode, resp.body.size(),
+                             false, false, 0.0});
+      if (resp.ok && resp.statusCode >= 200 && resp.statusCode < 300) {
+        sheets.push_back(resp.body);
+      }
+    }
+  }
+  return sheets;
+}
+
+std::string BrowserEngine::renderAboutPage(std::string_view aboutUrl) const {
+  if (aboutUrl == "about:blank") {
+    return "<!doctype html><html><head><title>about:blank</title></head><body></body></html>";
+  }
+  if (aboutUrl == "about:version") {
+    return R"(<!doctype html><html><head><title>about:version — Firefox C++</title>
+<style>
+  body { margin: 0; padding: 32px; background-color: #1c1b22; color: #fbfbfe; font-size: 16px; }
+  h1 { color: #ff9400; font-size: 28px; margin-bottom: 16px; }
+  .card { background-color: #2b2a33; padding: 20px; border-radius: 8px; margin-bottom: 12px; }
+</style></head><body>
+  <h1>Firefox C++ (Gecko/Stylo/WebRender Native Translation)</h1>
+  <div class="card">Subsystems: Necko (URL, HTTP/1.1, HTTP/2, QUIC/HTTP3, QPACK, DNS/DoH, Cache2, Cookie, WebSocket)</div>
+  <div class="card">Engines: Stylo CSS4, WHATWG HTML5 DOM, SpiderMonkey-arch JS VM + Mark-Sweep GC, Gecko Layout (Block/Flex/Grid/Table), WebRender + SWGL, APZ Compositor, Linux IPC + seccomp-bpf</div>
+</body></html>)";
+  }
+  if (aboutUrl == "about:networking") {
+    std::ostringstream html;
+    html << "<!doctype html><html><head><title>about:networking</title>"
+         << "<style>body{margin:0;padding:24px;background-color:#1c1b22;color:#fbfbfe;}"
+         << "h1{color:#00ddff;} .row{padding:6px;background-color:#2b2a33;margin-bottom:4px;}</style></head><body>"
+         << "<h1>about:networking (" << mNetworkLog.size() << " requests, "
+         << mTracking.blockedCount() << " trackers blocked)</h1>";
+    for (const auto& e : mNetworkLog) {
+      html << "<div class='row'>" << e.method << " " << dom::EscapeHtmlText(e.url)
+           << " -> HTTP " << e.status << " (" << e.bytesReceived << " bytes"
+           << (e.fromCache ? ", CACHED" : "")
+           << (e.blockedByTracker ? ", BLOCKED" : "") << ")</div>";
+    }
+    html << "</body></html>";
+    return html.str();
+  }
+  if (aboutUrl == "about:config") {
+    std::ostringstream html;
+    html << "<!doctype html><html><head><title>about:config</title>"
+         << "<style>body{margin:0;padding:24px;background-color:#1c1b22;color:#fbfbfe;}"
+         << ".pref{padding:6px;background-color:#2b2a33;margin-bottom:4px;}</style></head><body>"
+         << "<h1>about:config</h1>";
+    for (const auto& [k, v] : mPrefs) {
+      html << "<div class='pref'>" << dom::EscapeHtmlText(k) << " = "
+           << dom::EscapeHtmlText(v) << "</div>";
+    }
+    html << "</body></html>";
+    return html.str();
+  }
+  if (aboutUrl == "about:memory") {
+    std::ostringstream html;
+    html << "<!doctype html><html><head><title>about:memory</title>"
+         << "<style>body{margin:0;padding:24px;background-color:#1c1b22;color:#fbfbfe;}</style></head><body>"
+         << "<h1>about:memory</h1>"
+         << "<p>Open tabs: " << mTabs.size() << "</p>"
+         << "<p>HTTP Cache entries: " << mHttpCache.EntryCount()
+         << " (" << mHttpCache.CurrentBytes() << " bytes)</p>"
+         << "<p>Cookies stored: " << mCookies.Count() << "</p>"
+         << "</body></html>";
+    return html.str();
+  }
+
+  // about:home / about:newtab
+  std::ostringstream html;
+  html << R"(<!doctype html><html><head><title>New Tab — Firefox C++</title>
+<style>
+  body { margin: 0; padding: 40px; background-color: #2b2a33; color: #fbfbfe; }
+  h1 { color: #ff7139; font-size: 32px; margin-bottom: 24px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr 1fr; column-gap: 16px; row-gap: 16px; }
+  .tile { background-color: #42414d; padding: 16px; border-radius: 8px; color: #ffffff; }
+</style></head><body>
+  <h1>Firefox C++</h1>
+  <div class="grid">)";
+  auto tops = mPlaces.topSites(6);
+  if (tops.empty()) {
+    html << "<div class='tile'><a href='about:version'>about:version</a></div>"
+         << "<div class='tile'><a href='about:networking'>about:networking</a></div>"
+         << "<div class='tile'><a href='about:config'>about:config</a></div>";
+  } else {
+    for (const auto& site : tops) {
+      html << "<div class='tile'><a href='" << dom::EscapeHtmlAttribute(site.url)
+           << "'>" << dom::EscapeHtmlText(site.title.empty() ? site.url : site.title)
+           << "</a></div>";
+    }
+  }
+  html << "</div></body></html>";
+  return html.str();
+}
+
+NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
+                                         BrowserTab* targetTab) {
+  NavigationResult res;
+  BrowserTab* tab = targetTab ? targetTab : activeTab();
+  if (!tab) tab = openTab("");
+
+  std::string url(rawUrl);
+  if (url.empty()) url = "about:home";
+  bool jsEnabled = (mPrefs["javascript.enabled"] != "false");
+
+  // 1. Встроенные страницы about:*
+  if (url.rfind("about:", 0) == 0) {
+    std::string html = renderAboutPage(url);
+    tab->loadHtml(html, url, {}, jsEnabled);
+    tab->window().history.pushState(url, tab->title(), "");
+    res.ok = true;
+    res.httpStatus = 200;
+    res.finalUrl = url;
+    res.title = tab->title();
+    return res;
+  }
+
+  // 2. data:text/html,...
+  if (url.rfind("data:", 0) == 0) {
+    auto comma = url.find(',');
+    std::string body = (comma == std::string::npos) ? "" : url.substr(comma + 1);
+    tab->loadHtml(body, url, {}, jsEnabled);
+    tab->window().history.pushState(url, tab->title(), "");
+    res.ok = true;
+    res.httpStatus = 200;
+    res.finalUrl = url;
+    res.title = tab->title();
+    return res;
+  }
+
+  // 3. file://
+  if (url.rfind("file://", 0) == 0) {
+    std::string path = url.substr(7);
+    std::string body = ReadFileToString(path);
+    if (body.empty()) {
+      res.ok = false;
+      res.error = "Unable to read local file: " + path;
+      return res;
+    }
+    tab->loadHtml(body, url, {}, jsEnabled);
+    tab->window().history.pushState(url, tab->title(), "");
+    mPlaces.recordVisit(url, tab->title(), NowEpochSec(), true);
+    res.ok = true;
+    res.httpStatus = 200;
+    res.finalUrl = url;
+    res.title = tab->title();
+    return res;
+  }
+
+  // 4. http:// и https:// через полный стек Necko (TrackingProtection + CookieService + HttpCache + HttpClient!)
+  if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+    url = "https://" + url;
+  }
+  if (mTracking.shouldBlock(url)) {
+    mNetworkLog.push_back({"GET", url, 0, 0, false, true, 0.0});
+    res.ok = false;
+    res.error = "Blocked by Tracking Protection: " + url;
+    return res;
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  std::string host = ExtractHost(url);
+  std::string path = ExtractPath(url);
+  bool isHttps = (url.rfind("https://", 0) == 0);
+  int64_t nowSec = NowEpochSec();
+
+  // Проверяем свежий HTTP-кэш (RFC 9111)
+  network::cache::HeaderList reqHeaderList;
+  std::vector<std::pair<std::string, std::string>> extraHeaders;
+  std::string cookieHdr =
+      mCookies.GetCookieHeader(host, path, isHttps, true, true, nowSec);
+  if (!cookieHdr.empty()) {
+    reqHeaderList.emplace_back("Cookie", cookieHdr);
+    extraHeaders.emplace_back("Cookie", cookieHdr);
+  }
+  auto cacheLookup = mHttpCache.Lookup(url, reqHeaderList, nowSec);
+  if (cacheLookup.kind == network::cache::CacheLookupKind::FreshHit &&
+      cacheLookup.entry) {
+    auto tmpDoc = dom::ParseHtmlDocument(cacheLookup.entry->body, url);
+    auto extraCss = FetchLinkedStylesheets(*tmpDoc, url);
+    tab->loadHtml(cacheLookup.entry->body, url, extraCss, jsEnabled);
+    tab->window().history.pushState(url, tab->title(), "");
+    mPlaces.recordVisit(url, tab->title(), nowSec, true);
+    mNetworkLog.push_back({"GET", url, cacheLookup.entry->statusCode,
+                           cacheLookup.entry->body.size(), true, false, 0.0});
+    res.ok = true;
+    res.httpStatus = cacheLookup.entry->statusCode;
+    res.finalUrl = url;
+    res.title = tab->title();
+    return res;
+  }
+
+  auto httpResp = mHttpClient.Get(url, extraHeaders);
+  auto t1 = std::chrono::steady_clock::now();
+  double elapsedMs =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  mNetworkLog.push_back({"GET", url, httpResp.statusCode, httpResp.body.size(),
+                         false, false, elapsedMs});
+  if (!httpResp.ok) {
+    res.ok = false;
+    res.error = httpResp.error;
+    return res;
+  }
+
+  // Сохраняем Set-Cookie в CookieService и собираем заголовки ответа для кэша
+  network::cache::HeaderList respHeaderList;
+  for (const auto& entry : httpResp.headers.Entries()) {
+    respHeaderList.emplace_back(entry.header.Name(), entry.value);
+    if (ToLowerAscii(entry.header.Name()) == "set-cookie") {
+      std::istringstream iss(entry.value);
+      std::string line;
+      while (std::getline(iss, line)) {
+        if (!line.empty()) {
+          mCookies.SetCookieFromHeader(host, path, isHttps, line, nowSec);
+        }
+      }
+    }
+  }
+
+  // Кэшируем ответ в HttpCacheStorage
+  mHttpCache.Store(url, httpResp.statusCode, reqHeaderList, respHeaderList,
+                   httpResp.body, nowSec);
+
+  // Загружаем связанные таблицы стилей <link rel="stylesheet">
+  auto preDoc = dom::ParseHtmlDocument(httpResp.body, url);
+  auto extraCss = FetchLinkedStylesheets(*preDoc, url);
+
+  tab->loadHtml(httpResp.body, url, extraCss, jsEnabled);
+  tab->window().history.pushState(url, tab->title(), "");
+  mPlaces.recordVisit(url, tab->title(), nowSec, true);
+
+  res.ok = true;
+  res.httpStatus = httpResp.statusCode;
+  res.finalUrl = httpResp.finalUrl.empty() ? url : httpResp.finalUrl;
+  res.title = tab->title();
+  return res;
+}
+
+NavigationResult BrowserEngine::goBack(BrowserTab* targetTab) {
+  BrowserTab* tab = targetTab ? targetTab : activeTab();
+  if (!tab || !tab->window().history.back()) return {};
+  return navigate(tab->window().history.currentUrl(), tab);
+}
+
+NavigationResult BrowserEngine::goForward(BrowserTab* targetTab) {
+  BrowserTab* tab = targetTab ? targetTab : activeTab();
+  if (!tab || !tab->window().history.forward()) return {};
+  return navigate(tab->window().history.currentUrl(), tab);
+}
+
+NavigationResult BrowserEngine::reload(BrowserTab* targetTab) {
+  BrowserTab* tab = targetTab ? targetTab : activeTab();
+  if (!tab) return {};
+  return navigate(tab->url(), tab);
+}
+
+std::string BrowserEngine::saveSessionJson() const {
+  js::Runtime rt;
+  js::JsObject* root = rt.newObject();
+  root->defineData("activeIndex", js::Value::Number(static_cast<double>(mActiveIdx)));
+  std::vector<js::Value> tabVals;
+  for (const auto& t : mTabs) {
+    js::JsObject* o = rt.newObject();
+    o->defineData("url", js::Value::String(t->url()));
+    o->defineData("title", js::Value::String(t->title()));
+    tabVals.push_back(js::Value::Object(o));
+  }
+  root->defineData("tabs", js::Value::Object(rt.newArray(std::move(tabVals))));
+  return js::JsonStringify(rt, js::Value::Object(root), 2);
+}
+
+bool BrowserEngine::restoreSessionJson(std::string_view json) {
+  js::Runtime rt;
+  try {
+    js::Value v = js::JsonParse(rt, json);
+    if (!v.isObject()) return false;
+    js::Value tabsVal = v.objVal->get("tabs", &rt, v.objVal);
+    if (!tabsVal.isObject() || tabsVal.objVal->kind() != js::ObjectKind::Array) {
+      return false;
+    }
+    mTabs.clear();
+    for (const auto& tv : tabsVal.objVal->elements) {
+      if (!tv.isObject()) continue;
+      std::string url = tv.objVal->get("url", &rt, tv.objVal).toString();
+      openTab(url);
+    }
+    size_t idx = static_cast<size_t>(v.objVal->get("activeIndex", &rt, v.objVal).toUint32());
+    if (idx < mTabs.size()) mActiveIdx = idx;
+    return !mTabs.empty();
+  } catch (...) {
+    return false;
+  }
+}
+
+//-----------------------------------------------------------------------------
+// BrowserChromeWindow
+//-----------------------------------------------------------------------------
+
+BrowserChromeWindow::BrowserChromeWindow(int width, int height,
+                                         bool preferHeadless)
+    : mWidth(std::max(320, width)),
+      mHeight(std::max(240, height)),
+      mEngine(mWidth, std::max(100, mHeight - kChromeHeight)),
+      mWindow(widget::CreatePlatformWindow(preferHeadless)),
+      mWindowFb(mWidth, mHeight) {
+  mBackBtn.label = "<";
+  mFwdBtn.label = ">";
+  mReloadBtn.label = "R";
+  mUrlBar.placeholder = "Enter URL or about:home ...";
+
+  mBackBtn.onClick = [this]() { mEngine.goBack(); SyncChromeState(); };
+  mFwdBtn.onClick = [this]() { mEngine.goForward(); SyncChromeState(); };
+  mReloadBtn.onClick = [this]() { mEngine.reload(); SyncChromeState(); };
+  mUrlBar.onSubmit = [this](const std::string& url) {
+    mEngine.navigate(url);
+    mUrlBar.focused = false;
+    SyncChromeState();
+  };
+  mTabStrip.onSelectTab = [this](uint64_t id) {
+    mEngine.selectTab(id);
+    SyncChromeState();
+  };
+  mTabStrip.onCloseTab = [this](uint64_t id) {
+    mEngine.closeTab(id);
+    if (mEngine.tabs().empty()) mEngine.openTab("about:home");
+    SyncChromeState();
+  };
+  mTabStrip.onNewTab = [this]() {
+    mEngine.openTab("about:home");
+    SyncChromeState();
+  };
+
+  LayoutChromeWidgets();
+}
+
+void BrowserChromeWindow::LayoutChromeWidgets() {
+  mTabStrip.bounds = {0.0f, 0.0f, static_cast<float>(mWidth), 34.0f};
+  mBackBtn.bounds = {8.0f, 40.0f, 30.0f, 30.0f};
+  mFwdBtn.bounds = {42.0f, 40.0f, 30.0f, 30.0f};
+  mReloadBtn.bounds = {76.0f, 40.0f, 30.0f, 30.0f};
+  mUrlBar.bounds = {114.0f, 40.0f, std::max(100.0f, static_cast<float>(mWidth) - 124.0f), 30.0f};
+}
+
+void BrowserChromeWindow::SyncChromeState() {
+  mTabStrip.tabs.clear();
+  BrowserTab* active = mEngine.activeTab();
+  for (const auto& t : mEngine.tabs()) {
+    mTabStrip.tabs.push_back({t->id(), t->title(), t.get() == active, false});
+  }
+  if (active) {
+    if (!mUrlBar.focused) mUrlBar.setText(active->url());
+    mBackBtn.enabled = active->window().history.canGoBack();
+    mFwdBtn.enabled = active->window().history.canGoForward();
+    if (mWindow) mWindow->setTitle(active->title() + " — Firefox C++");
+  }
+}
+
+bool BrowserChromeWindow::open(std::string_view title) {
+  if (mEngine.tabs().empty()) mEngine.openTab("about:home");
+  bool ok = mWindow->open(mWidth, mHeight, title);
+  SyncChromeState();
+  if (ok) renderFrame();
+  return ok;
+}
+
+void BrowserChromeWindow::close() {
+  if (mWindow) mWindow->close();
+}
+
+bool BrowserChromeWindow::isOpen() const noexcept {
+  return mWindow && mWindow->isOpen();
+}
+
+void BrowserChromeWindow::renderFrame() {
+  SyncChromeState();
+  webrender::DisplayListBuilder dl({0, 1}, {static_cast<float>(mWidth),
+                                            static_cast<float>(kChromeHeight)});
+  dl.pushRect({0, 0, static_cast<float>(mWidth), static_cast<float>(kChromeHeight)},
+              webrender::ColorF::fromU8(43, 42, 51));
+  mTabStrip.paint(dl);
+  mBackBtn.paint(dl);
+  mFwdBtn.paint(dl);
+  mReloadBtn.paint(dl);
+  mUrlBar.paint(dl);
+
+  webrender::swgl::Framebuffer chromeFb(mWidth, kChromeHeight);
+  mChromeRenderer.render(dl.finalize(1), chromeFb, webrender::ColorF::fromU8(43, 42, 51));
+
+  // Композитим Chrome сверху + активный контент снизу в единый Framebuffer окна
+  mWindowFb.clear(webrender::ColorF::white());
+  webrender::swgl::BlitRgba(
+      mWindowFb, {0, 0, static_cast<float>(mWidth), static_cast<float>(kChromeHeight)},
+      chromeFb.data(), chromeFb.width(), chromeFb.height(), {}, 1.0f, {});
+  if (BrowserTab* active = mEngine.activeTab()) {
+    const auto& contentFb = active->framebuffer();
+    webrender::swgl::BlitRgba(
+        mWindowFb,
+        {0, static_cast<float>(kChromeHeight),
+         static_cast<float>(contentFb.width()),
+         static_cast<float>(contentFb.height())},
+        contentFb.data(), contentFb.width(), contentFb.height(), {}, 1.0f, {});
+  }
+  if (mWindow) mWindow->present(mWindowFb);
+}
+
+void BrowserChromeWindow::HandleMouse(const widget::MouseEvent& ev) {
+  if (ev.y < static_cast<float>(kChromeHeight)) {
+    if (mTabStrip.handleMouse(ev)) return;
+    if (mBackBtn.handleMouse(ev)) return;
+    if (mFwdBtn.handleMouse(ev)) return;
+    if (mReloadBtn.handleMouse(ev)) return;
+    mUrlBar.handleMouse(ev);
+    return;
+  }
+  mUrlBar.focused = false;
+  BrowserTab* active = mEngine.activeTab();
+  if (!active) return;
+
+  float contentY = ev.y - static_cast<float>(kChromeHeight);
+  if (ev.kind == widget::MouseEventKind::Wheel) {
+    active->scrollBy(ev.wheelDeltaX, ev.wheelDeltaY);
+  } else if (ev.kind == widget::MouseEventKind::Up && ev.button == 0) {
+    if (auto href = active->handleClick(ev.x, contentY); href.has_value()) {
+      mEngine.navigate(*href, active);
+    }
+  }
+}
+
+void BrowserChromeWindow::HandleKey(const widget::KeyEvent& ev) {
+  if (mUrlBar.handleKey(ev)) return;
+  if (ev.code == widget::KeyCode::PageDown && mEngine.activeTab()) {
+    mEngine.activeTab()->scrollBy(0.0f, 300.0f);
+  } else if (ev.code == widget::KeyCode::PageUp && mEngine.activeTab()) {
+    mEngine.activeTab()->scrollBy(0.0f, -300.0f);
+  }
+}
+
+bool BrowserChromeWindow::stepEvents() {
+  if (!mWindow || !mWindow->isOpen()) return false;
+  bool alive = mWindow->pollEvents(
+      [this](const widget::MouseEvent& ev) { HandleMouse(ev); },
+      [this](const widget::KeyEvent& ev) { HandleKey(ev); });
+  if (alive) renderFrame();
+  return alive;
+}
+
+}  // namespace chrome
