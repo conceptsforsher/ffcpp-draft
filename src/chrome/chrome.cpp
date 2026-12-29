@@ -31,27 +31,31 @@ std::string ToLowerAscii(std::string_view s) {
 }
 
 std::string ExtractHost(std::string_view url) {
-  auto pos = url.find("://");
-  if (pos == std::string_view::npos) return "";
-  size_t start = pos + 3;
-  size_t end = url.find_first_of(":/?#", start);
-  return ToLowerAscii(url.substr(start, end == std::string_view::npos ? url.size() - start : end - start));
+  auto parsed = network::url::StandardUrl::Parse(url, nullptr);
+  if (parsed.IsValid() && parsed.HasAuthority()) {
+    return parsed.Host();
+  }
+  return "";
 }
 
 std::string ExtractPath(std::string_view url) {
-  auto pos = url.find("://");
-  if (pos == std::string_view::npos) return "/";
-  size_t slash = url.find('/', pos + 3);
-  if (slash == std::string_view::npos) return "/";
-  size_t q = url.find_first_of("?#", slash);
-  return std::string(url.substr(slash, q == std::string_view::npos ? url.size() - slash : q - slash));
+  auto parsed = network::url::StandardUrl::Parse(url, nullptr);
+  if (parsed.IsValid() && !parsed.IsOpaque()) {
+    std::string fp = parsed.FilePath();
+    return fp.empty() ? "/" : fp;
+  }
+  return "/";
 }
 
-std::string ExtractOrigin(std::string_view url) {
-  auto pos = url.find("://");
-  if (pos == std::string_view::npos) return std::string(url);
-  size_t slash = url.find('/', pos + 3);
-  return std::string(slash == std::string_view::npos ? url : url.substr(0, slash));
+bool IsImageMime(std::string_view mime) noexcept {
+  return mime.rfind("image/", 0) == 0;
+}
+
+bool IsPlainTextMime(std::string_view mime) noexcept {
+  return mime == "text/plain" || mime == "application/json" ||
+         mime == "text/css" || mime == "text/javascript" ||
+         mime == "application/javascript" || mime == "application/xml" ||
+         mime == "text/xml";
 }
 
 std::string ReadFileToString(const std::string& path) {
@@ -501,20 +505,146 @@ void BrowserEngine::resize(int width, int height) {
   for (auto& t : mTabs) t->resize(mViewportW, mViewportH);
 }
 
+void BrowserEngine::addBeforeRequestHook(BeforeRequestHook hook) {
+  if (hook) mBeforeRequestHooks.push_back(std::move(hook));
+}
+
+void BrowserEngine::addDocumentLoadedHook(DocumentLoadedHook hook) {
+  if (hook) mDocumentLoadedHooks.push_back(std::move(hook));
+}
+
+bool BrowserEngine::isJavascriptEnabled() const noexcept {
+  if (!mLibPref.GetBool("javascript.enabled", true)) return false;
+  auto it = mPrefs.find("javascript.enabled");
+  if (it != mPrefs.end() && it->second == "false") return false;
+  return true;
+}
+
+bool BrowserEngine::isTrackingProtectionEnabled() const noexcept {
+  if (mLibPref.HasUserValue("privacy.trackingprotection.enabled")) {
+    return mLibPref.GetBool("privacy.trackingprotection.enabled", mTracking.enabled);
+  }
+  return mTracking.enabled;
+}
+
+BeforeRequestDecision BrowserEngine::RunBeforeRequestHooks(
+    std::string_view url) const {
+  for (const auto& hook : mBeforeRequestHooks) {
+    auto dec = hook(url);
+    if (dec.cancel || !dec.redirectUrl.empty()) return dec;
+  }
+  return {};
+}
+
+void BrowserEngine::NotifyDocumentLoaded(BrowserTab& tab) {
+  for (auto& hook : mDocumentLoadedHooks) {
+    hook(tab);
+  }
+}
+
+std::string BrowserEngine::DecodeTextPayload(
+    std::string_view rawBytes, std::string_view charsetHint) const {
+  if (auto bom = platform::encoding::Encoding::forBom(rawBytes);
+      bom && bom->first != platform::encoding::kUtf8) {
+    return bom->first->decode(rawBytes).utf8;
+  }
+  if (!charsetHint.empty()) {
+    if (const auto* enc = platform::encoding::Encoding::forLabel(charsetHint);
+        enc && enc != platform::encoding::kUtf8) {
+      return enc->decode(rawBytes).utf8;
+    }
+  }
+  return std::string(rawBytes);
+}
+
+std::string BrowserEngine::LoadSniffedPayload(
+    BrowserTab& tab, std::string_view rawBytes, std::string_view url,
+    std::string_view hintMime, std::string_view charsetHint, bool jsEnabled,
+    bool fetchSubresources, bool allowSniff,
+    const std::vector<std::string>& cspHeaders,
+    const std::vector<std::string>& cspReportOnlyHeaders) {
+  std::string mime =
+      (!allowSniff && !hintMime.empty())
+          ? ToLowerAscii(hintMime)
+          : network::mime::SniffMimeType(rawBytes, hintMime);
+
+  // 1. ImageDocument (аналог dom/html/ImageDocument.cpp в Mozilla Firefox)
+  if (IsImageMime(mime)) {
+    if (auto decoded = webrender::image::DecodeImage(rawBytes);
+        decoded && decoded->valid()) {
+      std::string fname = "Image";
+      if (auto parsed = network::url::StandardUrl::Parse(url, nullptr);
+          parsed.IsValid() && !parsed.FileName().empty()) {
+        fname = parsed.FileName();
+      }
+      std::ostringstream docHtml;
+      docHtml << "<!doctype html><html><head><title>"
+              << dom::EscapeHtmlText(fname) << " (" << decoded->width << "x"
+              << decoded->height << ")</title>"
+              << "<style>body{margin:0;background-color:#222222;display:flex;"
+              << "justify-content:center;align-items:center;height:100vh;}"
+              << "</style></head><body><img id='ffcpp-image-doc' width='"
+              << decoded->width << "' height='" << decoded->height
+              << "' alt='" << dom::EscapeHtmlAttribute(fname)
+              << "'></body></html>";
+      tab.loadHtml(docHtml.str(), url, {}, false, cspHeaders,
+                   cspReportOnlyHeaders);
+      if (auto* imgEl = tab.window().document().getElementById("ffcpp-image-doc")) {
+        imgEl->decodedImageWidth = decoded->width;
+        imgEl->decodedImageHeight = decoded->height;
+        imgEl->decodedImageRgba = std::move(decoded->rgba);
+        tab.updateAndRender();
+      }
+      return mime;
+    }
+  }
+
+  std::string decodedText = DecodeTextPayload(rawBytes, charsetHint);
+
+  // 2. TextDocument (аналог dom/html/TextDocument.cpp в Mozilla Firefox)
+  if (IsPlainTextMime(mime)) {
+    std::ostringstream docHtml;
+    docHtml << "<!doctype html><html><head><title>"
+            << dom::EscapeHtmlText(url) << "</title>"
+            << "<style>body{margin:12px;background-color:#ffffff;color:#111111;}"
+            << "pre{white-space:pre-wrap;font-family:monospace;margin:0;}"
+            << "</style></head><body><pre id='ffcpp-text-doc'>"
+            << dom::EscapeHtmlText(decodedText) << "</pre></body></html>";
+    tab.loadHtml(docHtml.str(), url, {}, false, cspHeaders,
+                 cspReportOnlyHeaders);
+    return mime;
+  }
+
+  // 3. HTMLDocument (стандартный парсер HTML5 + внешние CSS + <img>)
+  std::vector<std::string> extraCss;
+  if (fetchSubresources) {
+    security::csp::CspContext preCsp(security::Origin::fromUrl(url),
+                                     std::string(url));
+    for (const auto& h : cspHeaders) preCsp.appendPolicyHeader(h, false);
+    auto preDoc = dom::ParseHtmlDocument(decodedText, url);
+    extraCss = FetchLinkedStylesheets(*preDoc, url, &preCsp);
+  }
+  tab.loadHtml(decodedText, url, extraCss, jsEnabled, cspHeaders,
+               cspReportOnlyHeaders);
+  if (fetchSubresources) {
+    FetchAndDecodeImages(tab, url);
+  }
+  return mime;
+}
+
 std::string BrowserEngine::ResolveRelativeUrl(std::string_view baseUrl,
                                               std::string_view rel) const {
-  if (rel.find("://") != std::string_view::npos ||
-      rel.rfind("about:", 0) == 0 || rel.rfind("data:", 0) == 0) {
+  if (rel.rfind("about:", 0) == 0 || rel.rfind("data:", 0) == 0) {
     return std::string(rel);
   }
-  std::string origin = ExtractOrigin(baseUrl);
-  if (!rel.empty() && rel[0] == '/') {
-    return origin + std::string(rel);
+  auto base = network::url::StandardUrl::Parse(baseUrl, nullptr);
+  if (base.IsValid()) {
+    std::string resolved = base.Resolve(rel);
+    if (!resolved.empty()) return resolved;
   }
-  std::string path = ExtractPath(baseUrl);
-  auto slash = path.rfind('/');
-  std::string dir = (slash == std::string::npos) ? "/" : path.substr(0, slash + 1);
-  return origin + dir + std::string(rel);
+  auto direct = network::url::StandardUrl::Parse(rel, nullptr);
+  if (direct.IsValid()) return direct.Spec();
+  return std::string(rel);
 }
 
 js::FetchResponse BrowserEngine::HandleJsFetch(BrowserTab& tab,
@@ -543,7 +673,23 @@ js::FetchResponse BrowserEngine::HandleJsFetch(BrowserTab& tab,
     out.error = "Blocked by Content Security Policy (connect-src)";
     return out;
   }
-  if (mTracking.shouldBlock(fullUrl, ExtractHost(baseUrl))) {
+  // Хуки WebExtensions webRequest.onBeforeRequest для fetch()
+  for (int hops = 0; hops < 8; ++hops) {
+    auto hookDec = RunBeforeRequestHooks(fullUrl);
+    if (hookDec.cancel) {
+      mNetworkLog.push_back({req.method, fullUrl, 0, 0, false, true, 0.0});
+      out.error = "Blocked by WebExtension webRequest";
+      return out;
+    }
+    if (!hookDec.redirectUrl.empty() && hookDec.redirectUrl != fullUrl) {
+      fullUrl = hookDec.redirectUrl;
+      out.url = fullUrl;
+      continue;
+    }
+    break;
+  }
+  if (isTrackingProtectionEnabled() &&
+      mTracking.shouldBlock(fullUrl, ExtractHost(baseUrl))) {
     mNetworkLog.push_back({req.method, fullUrl, 0, 0, false, true, 0.0});
     out.error = "Blocked by Tracking Protection";
     return out;
@@ -833,25 +979,53 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
 
   std::string url(rawUrl);
   if (url.empty()) url = "about:home";
-  bool jsEnabled = (mPrefs["javascript.enabled"] != "false");
+  bool jsEnabled = isJavascriptEnabled();
+
+  // 0. Хуки WebExtensions webRequest.onBeforeRequest (cancel / redirect)
+  for (int hops = 0; hops < 8; ++hops) {
+    auto hookDec = RunBeforeRequestHooks(url);
+    if (hookDec.cancel) {
+      mNetworkLog.push_back({"GET", url, 0, 0, false, true, 0.0});
+      res.ok = false;
+      res.error = "Blocked by WebExtension webRequest: " + url;
+      return res;
+    }
+    if (!hookDec.redirectUrl.empty() && hookDec.redirectUrl != url) {
+      url = hookDec.redirectUrl;
+      continue;
+    }
+    break;
+  }
 
   // 1. Встроенные страницы about:*
   if (url.rfind("about:", 0) == 0) {
     std::string html = renderAboutPage(url);
     tab->loadHtml(html, url, {}, jsEnabled);
+    NotifyDocumentLoaded(*tab);
     tab->window().history.pushState(url, tab->title(), "");
     res.ok = true;
     res.httpStatus = 200;
     res.finalUrl = url;
     res.title = tab->title();
+    res.mimeType = "text/html";
     return res;
   }
 
-  // 2. data:text/html,...
+  // 2. data:[<mediatype>][;base64],<data> (RFC 2397 + MIME Sniffing + ImageDocument/TextDocument)
   if (url.rfind("data:", 0) == 0) {
-    auto comma = url.find(',');
-    std::string body = (comma == std::string::npos) ? "" : url.substr(comma + 1);
-    tab->loadHtml(body, url, {}, jsEnabled);
+    network::url::DataUrlResult parsed;
+    if (!network::url::ParseDataUrl(url, parsed)) {
+      res.ok = false;
+      res.error = "Malformed data: URL";
+      return res;
+    }
+    std::string_view rawPayload(
+        reinterpret_cast<const char*>(parsed.payload.data()),
+        parsed.payload.size());
+    res.mimeType = LoadSniffedPayload(
+        *tab, rawPayload, url, parsed.mediaType, parsed.charset, jsEnabled,
+        false, /*allowSniff=*/false);
+    NotifyDocumentLoaded(*tab);
     tab->window().history.pushState(url, tab->title(), "");
     res.ok = true;
     res.httpStatus = 200;
@@ -860,7 +1034,7 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     return res;
   }
 
-  // 3. file://
+  // 3. file:// (MIME по расширению + байтовый сниффер + ImageDocument/TextDocument)
   if (url.rfind("file://", 0) == 0) {
     std::string path = url.substr(7);
     std::string body = ReadFileToString(path);
@@ -869,7 +1043,10 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
       res.error = "Unable to read local file: " + path;
       return res;
     }
-    tab->loadHtml(body, url, {}, jsEnabled);
+    std::string hintMime = network::mime::GuessMimeTypeFromExtension(path);
+    res.mimeType = LoadSniffedPayload(*tab, body, url, hintMime, "", jsEnabled,
+                                      true);
+    NotifyDocumentLoaded(*tab);
     tab->window().history.pushState(url, tab->title(), "");
     mPlaces.recordVisit(url, tab->title(), NowEpochSec(), true);
     res.ok = true;
@@ -879,11 +1056,15 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     return res;
   }
 
-  // 4. http:// и https:// через полный стек Necko (TrackingProtection + CookieService + HttpCache + HttpClient!)
+  // 4. http:// и https:// через полный стек Necko (StandardUrl IDNA + TrackingProtection + CookieService + HttpCache + HttpClient!)
   if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
     url = "https://" + url;
   }
-  if (mTracking.shouldBlock(url)) {
+  if (auto canon = network::url::StandardUrl::Parse(url, nullptr);
+      canon.IsValid()) {
+    url = canon.Spec();
+  }
+  if (isTrackingProtectionEnabled() && mTracking.shouldBlock(url)) {
     mNetworkLog.push_back({"GET", url, 0, 0, false, true, 0.0});
     res.ok = false;
     res.error = "Blocked by Tracking Protection: " + url;
@@ -908,10 +1089,17 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
   auto cacheLookup = mHttpCache.Lookup(url, reqHeaderList, nowSec);
   if (cacheLookup.kind == network::cache::CacheLookupKind::FreshHit &&
       cacheLookup.entry) {
-    auto tmpDoc = dom::ParseHtmlDocument(cacheLookup.entry->body, url);
-    auto extraCss = FetchLinkedStylesheets(*tmpDoc, url);
-    tab->loadHtml(cacheLookup.entry->body, url, extraCss, jsEnabled);
-    FetchAndDecodeImages(*tab, url);
+    std::string cachedMime = "text/html";
+    for (const auto& [hk, hv] : cacheLookup.entry->responseHeaders) {
+      if (ToLowerAscii(hk) == "content-type") {
+        auto sc = hv.find(';');
+        cachedMime = ToLowerAscii(sc == std::string::npos ? hv : hv.substr(0, sc));
+        break;
+      }
+    }
+    res.mimeType = LoadSniffedPayload(
+        *tab, cacheLookup.entry->body, url, cachedMime, "", jsEnabled, true);
+    NotifyDocumentLoaded(*tab);
     tab->window().history.pushState(url, tab->title(), "");
     mPlaces.recordVisit(url, tab->title(), nowSec, true);
     mNetworkLog.push_back({"GET", url, cacheLookup.entry->statusCode,
@@ -959,34 +1147,31 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     }
   }
 
-  // Перекодируем HTML-ответ в UTF-8 согласно BOM или заголовку Content-Type charset (encoding_rs)
-  std::string decodedBody = httpResp.body;
-  if (auto bom = platform::encoding::Encoding::forBom(decodedBody);
-      bom && bom->first != platform::encoding::kUtf8) {
-    decodedBody = bom->first->decode(decodedBody).utf8;
-  } else {
-    std::string charset = httpResp.head.Charset();
-    if (!charset.empty()) {
-      if (const auto* enc = platform::encoding::Encoding::forLabel(charset);
-          enc && enc != platform::encoding::kUtf8) {
-        decodedBody = enc->decode(decodedBody).utf8;
-      }
-    }
+  std::string hintMime = httpResp.head.ContentType();
+  std::string charsetHint = httpResp.head.Charset();
+  std::string cto;
+  bool allowSniff = true;
+  if (httpResp.head.GetContentTypeOptionsHeader(cto) &&
+      ToLowerAscii(cto).find("nosniff") != std::string::npos) {
+    allowSniff = false;
   }
 
-  // Кэшируем ответ в HttpCacheStorage
+  // Кэшируем сырой ответ в HttpCacheStorage (с декодированным текстом для HTML/текста)
+  std::string effectiveMime =
+      (!allowSniff && !hintMime.empty())
+          ? ToLowerAscii(hintMime)
+          : network::mime::SniffMimeType(httpResp.body, hintMime);
+  std::string cacheBody =
+      IsImageMime(effectiveMime)
+          ? httpResp.body
+          : DecodeTextPayload(httpResp.body, charsetHint);
   mHttpCache.Store(url, httpResp.statusCode, reqHeaderList, respHeaderList,
-                   decodedBody, nowSec);
+                   cacheBody, nowSec);
 
-  // Загружаем связанные таблицы стилей <link rel="stylesheet"> (с проверкой CSP и SRI)
-  security::csp::CspContext preCsp(security::Origin::fromUrl(url), url);
-  for (const auto& h : cspHeaders) preCsp.appendPolicyHeader(h, false);
-  auto preDoc = dom::ParseHtmlDocument(decodedBody, url);
-  auto extraCss = FetchLinkedStylesheets(*preDoc, url, &preCsp);
-
-  tab->loadHtml(decodedBody, url, extraCss, jsEnabled, cspHeaders,
-                cspReportOnlyHeaders);
-  FetchAndDecodeImages(*tab, url);
+  res.mimeType = LoadSniffedPayload(*tab, httpResp.body, url, hintMime,
+                                    charsetHint, jsEnabled, true, allowSniff,
+                                    cspHeaders, cspReportOnlyHeaders);
+  NotifyDocumentLoaded(*tab);
   tab->window().history.pushState(url, tab->title(), "");
   mPlaces.recordVisit(url, tab->title(), nowSec, true);
 

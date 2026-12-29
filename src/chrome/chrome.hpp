@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +31,8 @@
 #include "network/cache/http_cache.hpp"
 #include "network/cookie/cookie_service.hpp"
 #include "network/http/http_client.hpp"
+#include "network/mime/mime_sniffer.hpp"
+#include "network/url/standard_url.hpp"
 #include "platform/encoding/encoding_rs.hpp"
 #include "platform/prefs/preferences.hpp"
 #include "security/cors_sri.hpp"
@@ -140,8 +143,17 @@ struct NavigationResult {
   uint16_t httpStatus{0};
   std::string finalUrl;
   std::string title;
+  std::string mimeType;
   std::string error;
 };
+
+// Точки расширения BrowserEngine для WebExtensions (webRequest и content_scripts).
+struct BeforeRequestDecision {
+  bool cancel{false};
+  std::string redirectUrl;
+};
+using BeforeRequestHook = std::function<BeforeRequestDecision(std::string_view url)>;
+using DocumentLoadedHook = std::function<void(class BrowserTab& tab)>;
 
 class BrowserTab {
  public:
@@ -243,8 +255,24 @@ class BrowserEngine {
   platform::Preferences& libpref() noexcept { return mLibPref; }
   const platform::Preferences& libpref() const noexcept { return mLibPref; }
 
+  // Регистрация хуков перехвата запросов и пост-загрузки документа (WebExtensions).
+  void addBeforeRequestHook(BeforeRequestHook hook);
+  void addDocumentLoadedHook(DocumentLoadedHook hook);
+  bool isJavascriptEnabled() const noexcept;
+  bool isTrackingProtectionEnabled() const noexcept;
+
  private:
   std::string ResolveRelativeUrl(std::string_view baseUrl, std::string_view rel) const;
+  BeforeRequestDecision RunBeforeRequestHooks(std::string_view url) const;
+  void NotifyDocumentLoaded(BrowserTab& tab);
+  std::string DecodeTextPayload(std::string_view rawBytes,
+                                std::string_view charsetHint) const;
+  std::string LoadSniffedPayload(
+      BrowserTab& tab, std::string_view rawBytes, std::string_view url,
+      std::string_view hintMime, std::string_view charsetHint, bool jsEnabled,
+      bool fetchSubresources, bool allowSniff = true,
+      const std::vector<std::string>& cspHeaders = {},
+      const std::vector<std::string>& cspReportOnlyHeaders = {});
   js::FetchResponse HandleJsFetch(BrowserTab& tab, const js::FetchRequest& req);
   std::vector<std::string> FetchLinkedStylesheets(
       const dom::Document& doc, std::string_view baseUrl,
@@ -266,6 +294,8 @@ class BrowserEngine {
   std::vector<NetworkLogEntry> mNetworkLog;
   std::unordered_map<std::string, std::string> mPrefs;
   platform::Preferences mLibPref;
+  std::vector<BeforeRequestHook> mBeforeRequestHooks;
+  std::vector<DocumentLoadedHook> mDocumentLoadedHooks;
 };
 
 //-----------------------------------------------------------------------------

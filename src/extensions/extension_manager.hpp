@@ -101,6 +101,11 @@ class ExtensionManager {
   size_t injectContentScripts(chrome::BrowserTab& tab,
                               RunAt phase = RunAt::DocumentIdle);
 
+  // Подключение менеджера расширений к BrowserEngine: автоматическая
+  // фильтрация запросов webRequest.onBeforeRequest и автоинъекция
+  // content_scripts (document_start / document_end / document_idle) при каждой навигации.
+  void attachToEngine(chrome::BrowserEngine& engine);
+
   // browser.storage.local API.
   bool storageLocalSet(std::string_view extId, std::string key, std::string valueJson);
   std::optional<std::string> storageLocalGet(std::string_view extId,

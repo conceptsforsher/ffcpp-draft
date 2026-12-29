@@ -26,6 +26,7 @@
 #include <unordered_map>
 
 #include "dom/html_parser.hpp"
+#include "network/url/standard_url.hpp"
 #include "platform/encoding/encoding_rs.hpp"
 #include "security/origin.hpp"
 #include "security/webcrypto.hpp"
@@ -96,12 +97,16 @@ std::string PercentEncodeQuery(std::string_view s) {
 
 struct ParsedJsUrl {
   bool valid{false};
+  bool opaque{false};
   std::string protocol;  // "https:"
-  std::string hostname;  // "example.com"
+  std::string username;
+  std::string password;
+  std::string hostname;  // "example.com" (включая IDNA Punycode / IPv4 / IPv6)
   std::string port;      // "8080" или ""
   std::string pathname{"/"};
   std::string search;    // "?a=1" или ""
   std::string hash;      // "#top" или ""
+  std::string cachedOrigin{"null"};
 
   std::string host() const {
     return port.empty() ? hostname : (hostname + ":" + port);
@@ -111,107 +116,54 @@ struct ParsedJsUrl {
         protocol == "wss:" || protocol == "ftp:") {
       return protocol + "//" + host();
     }
-    return "null";
+    return cachedOrigin;
   }
   std::string href() const {
-    if (protocol == "about:" || protocol == "data:" || protocol == "javascript:") {
+    if (opaque || protocol == "about:" || protocol == "data:" ||
+        protocol == "javascript:") {
       return protocol + pathname + search + hash;
     }
-    return protocol + "//" + host() + pathname + search + hash;
+    std::string auth;
+    if (!username.empty() || !password.empty()) {
+      auth = username;
+      if (!password.empty()) {
+        auth.push_back(':');
+        auth += password;
+      }
+      auth.push_back('@');
+    }
+    return protocol + "//" + auth + host() + pathname + search + hash;
   }
 };
 
 ParsedJsUrl ParseJsUrl(std::string_view input, std::string_view base = "") {
   ParsedJsUrl out;
-  std::string resolved;
-  auto colon = input.find(':');
-  bool hasScheme = (colon != std::string_view::npos && colon > 0 &&
-                    std::isalpha(static_cast<unsigned char>(input[0])));
-  if (hasScheme) {
-    for (size_t i = 1; i < colon; ++i) {
-      unsigned char c = static_cast<unsigned char>(input[i]);
-      if (!std::isalnum(c) && c != '+' && c != '-' && c != '.') {
-        hasScheme = false;
-        break;
-      }
-    }
-  }
+  network::url::StandardUrl u =
+      base.empty() ? network::url::StandardUrl::Parse(input, nullptr)
+                   : network::url::StandardUrl::Parse(input, base);
+  if (!u.IsValid()) return out;
 
-  if (hasScheme) {
-    resolved = std::string(input);
-  } else if (!base.empty()) {
-    ParsedJsUrl b = ParseJsUrl(base);
-    if (!b.valid) return out;
-    if (input.empty()) return b;
-    if (input.rfind("//", 0) == 0) {
-      resolved = b.protocol + std::string(input);
-    } else if (input[0] == '/') {
-      resolved = b.protocol + "//" + b.host() + std::string(input);
-    } else if (input[0] == '?') {
-      resolved = b.protocol + "//" + b.host() + b.pathname + std::string(input);
-    } else if (input[0] == '#') {
-      resolved = b.protocol + "//" + b.host() + b.pathname + b.search + std::string(input);
-    } else {
-      auto slash = b.pathname.rfind('/');
-      std::string dir = (slash == std::string::npos) ? "/" : b.pathname.substr(0, slash + 1);
-      resolved = b.protocol + "//" + b.host() + dir + std::string(input);
-    }
+  out.valid = true;
+  out.opaque = u.IsOpaque();
+  out.protocol = u.Scheme() + ":";
+  out.username = u.Username();
+  out.password = u.Password();
+  out.hostname = u.Host();
+  if (u.Port() >= 0) {
+    out.port = std::to_string(u.Port());
+  }
+  if (u.IsOpaque()) {
+    // Извлекаем opaque-путь без query и fragment
+    std::string pqr = u.PathQueryRef();
+    size_t cut = pqr.find_first_of("?#");
+    out.pathname = (cut == std::string::npos) ? pqr : pqr.substr(0, cut);
   } else {
-    return out;
+    out.pathname = u.FilePath();
+    if (out.pathname.empty()) out.pathname = "/";
   }
-
-  auto cPos = resolved.find(':');
-  if (cPos == std::string::npos) return out;
-  out.protocol = ToLowerAscii(resolved.substr(0, cPos + 1));
-  std::string_view rest = std::string_view(resolved).substr(cPos + 1);
-
-  // Отделяем #hash
-  if (auto hPos = rest.find('#'); hPos != std::string_view::npos) {
-    out.hash = std::string(rest.substr(hPos));
-    rest = rest.substr(0, hPos);
-  }
-  // Отделяем ?search
-  if (auto qPos = rest.find('?'); qPos != std::string_view::npos) {
-    out.search = std::string(rest.substr(qPos));
-    rest = rest.substr(0, qPos);
-  }
-
-  if (rest.rfind("//", 0) == 0) {
-    rest.remove_prefix(2);
-    size_t slash = rest.find('/');
-    std::string_view auth = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
-    out.pathname = (slash == std::string_view::npos) ? "/" : std::string(rest.substr(slash));
-    if (auto at = auth.rfind('@'); at != std::string_view::npos) {
-      auth = auth.substr(at + 1);
-    }
-    if (!auth.empty() && auth.front() == '[') {
-      auto rb = auth.find(']');
-      if (rb == std::string_view::npos) return out;
-      out.hostname = ToLowerAscii(auth.substr(0, rb + 1));
-      if (rb + 1 < auth.size() && auth[rb + 1] == ':') {
-        out.port = std::string(auth.substr(rb + 2));
-      }
-    } else {
-      auto pCol = auth.rfind(':');
-      if (pCol != std::string_view::npos) {
-        out.hostname = ToLowerAscii(auth.substr(0, pCol));
-        out.port = std::string(auth.substr(pCol + 1));
-      } else {
-        out.hostname = ToLowerAscii(auth);
-      }
-    }
-    // Нормализация стандартных портов
-    if ((out.protocol == "http:" && out.port == "80") ||
-        (out.protocol == "https:" && out.port == "443") ||
-        (out.protocol == "ws:" && out.port == "80") ||
-        (out.protocol == "wss:" && out.port == "443")) {
-      out.port.clear();
-    }
-    out.valid = !out.hostname.empty();
-  } else {
-    out.pathname = std::string(rest);
-    out.valid = true;
-  }
+  if (!u.Query().empty()) out.search = "?" + u.Query();
+  if (!u.Ref().empty()) out.hash = "#" + u.Ref();
+  out.cachedOrigin = u.Origin();
   return out;
 }
 
@@ -618,6 +570,8 @@ void DomBridge::InstallWebPlatformApis() {
         obj->hostGetter = [state, spObj](Runtime&, const std::string& key) -> std::optional<Value> {
           if (key == "href") return Value::String(state->href());
           if (key == "protocol") return Value::String(state->protocol);
+          if (key == "username") return Value::String(state->username);
+          if (key == "password") return Value::String(state->password);
           if (key == "origin") return Value::String(state->origin());
           if (key == "host") return Value::String(state->host());
           if (key == "hostname") return Value::String(state->hostname);
@@ -647,6 +601,8 @@ void DomBridge::InstallWebPlatformApis() {
           }
           if (key == "port") { state->port = v.toString(); return true; }
           if (key == "hostname") { state->hostname = ToLowerAscii(v.toString()); return true; }
+          if (key == "username") { state->username = v.toString(); return true; }
+          if (key == "password") { state->password = v.toString(); return true; }
           return false;
         };
         obj->defineData("toString", Value::Object(rt.newNativeFunction(
@@ -839,12 +795,18 @@ void DomBridge::InstallWebPlatformApis() {
         if (mFetchHandler) {
           resp = mFetchHandler(req);
         } else if (req.url.rfind("data:", 0) == 0) {
-          auto comma = req.url.find(',');
-          resp.ok = (comma != std::string::npos);
+          network::url::DataUrlResult parsed;
+          resp.ok = network::url::ParseDataUrl(req.url, parsed);
           resp.status = resp.ok ? 200 : 400;
           resp.statusText = resp.ok ? "OK" : "Bad Request";
           resp.url = req.url;
-          if (resp.ok) resp.body = req.url.substr(comma + 1);
+          if (resp.ok) {
+            resp.body.assign(reinterpret_cast<const char*>(parsed.payload.data()),
+                             parsed.payload.size());
+            if (!parsed.mediaType.empty()) {
+              resp.headers.emplace_back("content-type", parsed.mediaType);
+            }
+          }
         } else {
           resp.ok = false;
           resp.error = "Network fetch handler is not attached";
@@ -1196,11 +1158,17 @@ void DomBridge::InstallWebPlatformApis() {
               if (mFetchHandler) {
                 resp = mFetchHandler(req);
               } else if (req.url.rfind("data:", 0) == 0) {
-                auto comma = req.url.find(',');
-                resp.ok = (comma != std::string::npos);
+                network::url::DataUrlResult parsed;
+                resp.ok = network::url::ParseDataUrl(req.url, parsed);
                 resp.status = resp.ok ? 200 : 400;
                 resp.statusText = resp.ok ? "OK" : "Bad Request";
-                if (resp.ok) resp.body = req.url.substr(comma + 1);
+                if (resp.ok) {
+                  resp.body.assign(reinterpret_cast<const char*>(parsed.payload.data()),
+                                   parsed.payload.size());
+                  if (!parsed.mediaType.empty()) {
+                    resp.headers.emplace_back("content-type", parsed.mediaType);
+                  }
+                }
               }
               st->readyState = 4;
               st->status = resp.status;

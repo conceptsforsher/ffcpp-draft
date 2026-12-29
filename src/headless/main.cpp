@@ -171,17 +171,15 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (extMgr.installedCount() > 0) {
+    extMgr.attachToEngine(engine);
+  }
+
   auto* tab = engine.openTab("");
   auto nav = engine.navigate(url, tab);
   if (!nav.ok) {
     std::cerr << "Navigation failed: " << nav.error << "\n";
     return 1;
-  }
-
-  if (extMgr.installedCount() > 0) {
-    extMgr.injectContentScripts(*tab, extensions::RunAt::DocumentStart);
-    extMgr.injectContentScripts(*tab, extensions::RunAt::DocumentEnd);
-    extMgr.injectContentScripts(*tab, extensions::RunAt::DocumentIdle);
   }
 
   if (!evalScript.empty()) {

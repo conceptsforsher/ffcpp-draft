@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "chrome/chrome.hpp"
+#include "security/webcrypto.hpp"
+#include "webrender/swgl.hpp"
 #include "network/http/http_client.hpp"
 
 namespace {
@@ -271,11 +273,82 @@ void TestChromeSubsystems() {
   EXPECT_TRUE(headlessWin->presentedFrames() >= 2);
 }
 
+void TestStandardUrlMimeImageAndTextDocuments() {
+  chrome::BrowserEngine eng(320, 200);
+  auto* tab = eng.openTab("");
+
+  // 1. data:text/html;base64,... (RFC 2397) + JS new URL() с IDNA Punycode и RFC 3986
+  std::string htmlSrc =
+      "<!doctype html><html><head><title>Base64Doc</title></head><body>"
+      "<div id='out'></div><script>"
+      "const u1 = new URL('https://пример.рф/a/b/../c?k=1#sec');"
+      "const u2 = new URL('../img/logo.png', 'https://example.org/docs/guide/index.html');"
+      "document.getElementById('out').textContent = u1.hostname + '|' + u1.pathname + '|' + u2.href;"
+      "</script></body></html>";
+  std::string b64Html = security::crypto::Base64Encode(
+      reinterpret_cast<const uint8_t*>(htmlSrc.data()), htmlSrc.size());
+  auto navHtml = eng.navigate("data:text/html;charset=utf-8;base64," + b64Html, tab);
+  EXPECT_TRUE(navHtml.ok);
+  EXPECT_EQ(navHtml.title, "Base64Doc");
+  EXPECT_EQ(navHtml.mimeType, "text/html");
+  auto* outEl = tab->window().document().getElementById("out");
+  EXPECT_TRUE(outEl != nullptr);
+  if (outEl) {
+    EXPECT_EQ(outEl->textContent(),
+              "xn--e1afmkfd.xn--p1ai|/a/c|https://example.org/docs/img/logo.png");
+  }
+
+  // 2. data:image/png;base64,... -> ImageDocument (аналог dom/html/ImageDocument.cpp)
+  webrender::swgl::Framebuffer redFb(20, 20);
+  redFb.clear(webrender::ColorF::fromU8(220, 30, 40));
+  auto pngBytes = webrender::swgl::EncodePng(redFb);
+  std::string pngB64 =
+      security::crypto::Base64Encode(pngBytes.data(), pngBytes.size());
+  auto navImg = eng.navigate("data:image/png;base64," + pngB64, tab);
+  EXPECT_TRUE(navImg.ok);
+  EXPECT_EQ(navImg.mimeType, "image/png");
+  EXPECT_TRUE(navImg.title.find("20x20") != std::string::npos);
+  auto* imgEl = tab->window().document().getElementById("ffcpp-image-doc");
+  EXPECT_TRUE(imgEl != nullptr);
+  if (imgEl) {
+    EXPECT_EQ(imgEl->decodedImageWidth, 20);
+    EXPECT_EQ(imgEl->decodedImageHeight, 20);
+  }
+  // В центре 320x200 экрана — отцентрированное красное изображение, а в углу (5,5) — фон #222222!
+  auto centerPx = tab->framebuffer().getPixel(160, 100);
+  EXPECT_EQ(static_cast<int>(centerPx.r), 220);
+  EXPECT_EQ(static_cast<int>(centerPx.g), 30);
+  EXPECT_EQ(static_cast<int>(centerPx.b), 40);
+  auto bgPx = tab->framebuffer().getPixel(5, 5);
+  EXPECT_EQ(static_cast<int>(bgPx.r), 0x22);
+
+  // 3. data:text/plain,... -> TextDocument (экранирование <script>, без выполнения JS)
+  auto navTxt = eng.navigate("data:text/plain,<script>bad()</script>Hello", tab);
+  EXPECT_TRUE(navTxt.ok);
+  EXPECT_EQ(navTxt.mimeType, "text/plain");
+  auto* preEl = tab->window().document().getElementById("ffcpp-text-doc");
+  EXPECT_TRUE(preEl != nullptr);
+  if (preEl) {
+    EXPECT_EQ(preEl->textContent(), "<script>bad()</script>Hello");
+  }
+
+  // 4. libpref javascript.enabled=false реально отключает выполнение <script>
+  eng.libpref().SetBool("javascript.enabled", false);
+  auto navNoJs = eng.navigate(
+      "data:text/html,<div id='x'>safe</div><script>document.getElementById('x').textContent='ran';</script>",
+      tab);
+  EXPECT_TRUE(navNoJs.ok);
+  auto* xEl = tab->window().document().getElementById("x");
+  EXPECT_TRUE(xEl != nullptr && xEl->textContent() == "safe");
+  eng.libpref().SetBool("javascript.enabled", true);
+}
+
 }  // namespace
 
 int main() {
   TestFullEndToEndHttpBrowser();
   TestChromeSubsystems();
+  TestStandardUrlMimeImageAndTextDocuments();
 
   std::cout << "[browser_e2e_test] Passed: " << gPassed << ", Failed: " << gFailed
             << "\n";

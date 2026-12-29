@@ -7,11 +7,14 @@
  *   4. webRequest.onBeforeRequest (cancel / redirectUrl)
  *   5. browser.storage.local и browser.runtime.sendMessage / onMessage
  */
+#include <unistd.h>
+
 #include <iostream>
 #include <string>
 
 #include "extensions/extension_manager.hpp"
 #include "extensions/match_pattern.hpp"
+#include "platform/io/path_utils.hpp"
 
 namespace {
 
@@ -156,11 +159,85 @@ void TestExtensionLifecycleInjectionAndWebRequest() {
   EXPECT_TRUE(!mgr.evaluateWebRequest("https://banner.ads.example/pixel.js").cancel);
 }
 
+void TestAttachToEngineAutoHooks() {
+  using namespace extensions;
+
+  const std::string manifest = R"({
+    "manifest_version": 3,
+    "name": "Auto Hook Extension",
+    "version": "1.0.0",
+    "permissions": ["webRequest"],
+    "content_scripts": [
+      {
+        "matches": ["file:///*"],
+        "css": ["theme.css"],
+        "js": ["banner.js"],
+        "run_at": "document_end"
+      }
+    ]
+  })";
+
+  ExtensionManager mgr;
+  auto extId = mgr.installFromJson(
+      manifest,
+      {
+          {"theme.css", "body { background-color: #112233 !important; }"},
+          {"banner.js", "document.getElementById('slot').textContent = 'AutoInjected';"},
+      });
+  EXPECT_TRUE(extId.has_value());
+
+  // Регистрируем webRequest cancel и redirect
+  MatchPatternSet cancelPat;
+  cancelPat.addPattern("*://*.blocked-by-ext.example/*");
+  EXPECT_TRUE(mgr.registerWebRequestFilter(
+      *extId, std::move(cancelPat),
+      [](std::string_view) -> WebRequestDecision { return {true, "", ""}; }));
+
+  const std::string tmpPath =
+      "/tmp/ffcpp_ext_attach_" + std::to_string(static_cast<long long>(::getpid())) + ".html";
+  EXPECT_TRUE(platform::WriteFileAtomic(
+      tmpPath,
+      "<!doctype html><html><body style='margin:0;height:200px;background:#ffffff;'>"
+      "<div id='slot'>Before</div></body></html>"));
+
+  MatchPatternSet redirPat;
+  redirPat.addPattern("https://redirect-me.example/*");
+  std::string targetFileUrl = "file://" + tmpPath;
+  EXPECT_TRUE(mgr.registerWebRequestFilter(
+      *extId, std::move(redirPat),
+      [targetFileUrl](std::string_view) -> WebRequestDecision {
+        return {false, targetFileUrl, ""};
+      }));
+
+  chrome::BrowserEngine engine(320, 200);
+  mgr.attachToEngine(engine);
+  auto* tab = engine.openTab("");
+
+  // 1. Автоматическая блокировка навигации через webRequest.onBeforeRequest
+  auto blockedNav = engine.navigate("https://ad.blocked-by-ext.example/page", tab);
+  EXPECT_TRUE(!blockedNav.ok);
+  EXPECT_TRUE(blockedNav.error.find("WebExtension") != std::string::npos);
+
+  // 2. Автоматический редирект webRequest + автоинъекция content_scripts (CSS + JS)
+  auto redirNav = engine.navigate("https://redirect-me.example/go", tab);
+  EXPECT_TRUE(redirNav.ok);
+  EXPECT_EQ(redirNav.finalUrl, targetFileUrl);
+  auto* slot = tab->window().document().getElementById("slot");
+  EXPECT_TRUE(slot != nullptr && slot->textContent() == "AutoInjected");
+  auto px = tab->framebuffer().getPixel(160, 100);
+  EXPECT_EQ(static_cast<int>(px.r), 0x11);
+  EXPECT_EQ(static_cast<int>(px.g), 0x22);
+  EXPECT_EQ(static_cast<int>(px.b), 0x33);
+
+  ::unlink(tmpPath.c_str());
+}
+
 }  // namespace
 
 int main() {
   TestMatchPatterns();
   TestExtensionLifecycleInjectionAndWebRequest();
+  TestAttachToEngineAutoHooks();
 
   std::cout << "[extensions_test] Passed: " << gPassed << ", Failed: " << gFailed
             << "\n";

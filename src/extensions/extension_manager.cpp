@@ -237,6 +237,19 @@ size_t ExtensionManager::injectContentScripts(chrome::BrowserTab& tab,
   return injected;
 }
 
+void ExtensionManager::attachToEngine(chrome::BrowserEngine& engine) {
+  engine.addBeforeRequestHook([this](std::string_view url) -> chrome::BeforeRequestDecision {
+    auto dec = evaluateWebRequest(url);
+    return {dec.cancel, dec.redirectUrl};
+  });
+  engine.addDocumentLoadedHook([this](chrome::BrowserTab& tab) {
+    if (installedCount() == 0) return;
+    injectContentScripts(tab, RunAt::DocumentStart);
+    injectContentScripts(tab, RunAt::DocumentEnd);
+    injectContentScripts(tab, RunAt::DocumentIdle);
+  });
+}
+
 bool ExtensionManager::storageLocalSet(std::string_view extId, std::string key,
                                        std::string valueJson) {
   auto* ext = find(extId);

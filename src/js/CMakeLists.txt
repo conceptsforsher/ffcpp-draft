@@ -17,6 +17,7 @@ target_include_directories(js
 target_link_libraries(js
     PUBLIC
         dom
+        network
         platform
         security
         wasm
