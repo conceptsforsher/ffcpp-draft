@@ -190,7 +190,7 @@ void TestFirefoxSyncE2ee() {
   auto keysB = SyncKeyBundle::deriveFromCredentials("alice@mozilla.org", "MasterSyncPass#2026", 5000);
   auto wrongKeys = SyncKeyBundle::deriveFromCredentials("alice@mozilla.org", "WrongPassword", 5000);
   EXPECT_TRUE(keysA.has_value() && keysB.has_value() && wrongKeys.has_value());
-  EXPECT_EQ(keysA->encryptionKey, keysB->encryptionKey);
+  EXPECT_TRUE(keysA->encryptionKey == keysB->encryptionKey);
   EXPECT_TRUE(keysA->encryptionKey != wrongKeys->encryptionKey);
 
   // Проверка шифрования/расшифровки и защиты целостности (GCM Tag + AAD)
