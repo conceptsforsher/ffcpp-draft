@@ -75,3 +75,7 @@ add_test(NAME media_audio_test COMMAND media_audio_test)
 add_executable(wasm_test wasm_test.cpp)
 target_link_libraries(wasm_test PRIVATE wasm js)
 add_test(NAME wasm_test COMMAND wasm_test)
+
+add_executable(extensions_test extensions_test.cpp)
+target_link_libraries(extensions_test PRIVATE extensions)
+add_test(NAME extensions_test COMMAND extensions_test)

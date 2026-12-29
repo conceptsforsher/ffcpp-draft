@@ -51,6 +51,7 @@ set(FFCPP_SUBMODULES
     widget
     chrome
     devtools
+    extensions
     headless
     browser
 )

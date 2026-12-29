@@ -27,6 +27,7 @@ UPSTREAM_MAP = {
     "widget": "widget/, widget/gtk/, widget/headless/",
     "chrome": "browser/components/, toolkit/components/places/, toolkit/components/antitracking/",
     "devtools": "devtools/server/ (RDP Inspector/Console/Network/Storage), tools/profiler/",
+    "extensions": "toolkit/components/extensions/ (WebExtensions MV2/MV3, MatchPattern, webRequest)",
     "browser": "browser/app/, browser/base/content/",
     "headless": "widget/headless/, toolkit/components/CommandLine/",
 }
