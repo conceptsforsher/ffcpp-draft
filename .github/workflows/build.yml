@@ -58,7 +58,7 @@ jobs:
         run: ccache -s
 
       - name: Запуск тестов Release
-        run: ctest --test-dir build-release --output-on-failure --verbose
+        run: ctest --test-dir build-release --output-on-failure --verbose --timeout 60
 
       - name: Сквозная проверка бинарей firefox-headless и firefox-browser
         run: |
@@ -117,4 +117,4 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build-debug --output-on-failure --verbose
+        run: ctest --test-dir build-debug --output-on-failure --verbose --timeout 60

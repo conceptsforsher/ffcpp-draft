@@ -64,7 +64,7 @@ std::vector<uint8_t> HexBytes(std::string_view hex) {
   return out;
 }
 
-std::string BytesToString(const std::vector<uint8_t>& v) {
+[[maybe_unused]] std::string BytesToString(const std::vector<uint8_t>& v) {
   return std::string(reinterpret_cast<const char*>(v.data()), v.size());
 }
 

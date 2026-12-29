@@ -728,7 +728,7 @@ DecodeResult DecodeGb18030(std::string_view input) {
         } else if (firstOff == 0x20) {
           AppendUtf8(kGB2312_SYMBOLS[trailOff], res.utf8);
         } else if (firstOff == 0x25 && trailOff >= 63 &&
-                   trailOff - 63 < kGB2312_SYMBOLS_AFTER_GREEK.size()) {
+                   static_cast<size_t>(trailOff - 63) < kGB2312_SYMBOLS_AFTER_GREEK.size()) {
           AppendUtf8(kGB2312_SYMBOLS_AFTER_GREEK[trailOff - 63], res.utf8);
         } else if (firstOff == 0x27 && trailOff < kGB2312_PINYIN.size()) {
           AppendUtf8(kGB2312_PINYIN[trailOff], res.utf8);

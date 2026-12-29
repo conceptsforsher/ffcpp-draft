@@ -47,9 +47,9 @@ void TestEscapeModule() {
   using namespace network::url;
 
   // Экранирование и разэкранирование пробелов и спецсимволов
-  std::string esc = EscapeURL("hello world/a?b=c", EscQuery | EscAlwaysCopy);
+  std::string esc = EscapeURL("hello world/a?b=c", EscQuery | EscSpaces | EscAlwaysCopy);
   EXPECT_TRUE(esc.find("%20") != std::string::npos);
-  EXPECT_EQ(EscapeCount("hello world/a?b=c", EscQuery | EscAlwaysCopy), esc.size());
+  EXPECT_EQ(EscapeCount("hello world/a?b=c", EscQuery | EscSpaces | EscAlwaysCopy), esc.size());
   EXPECT_EQ(UnescapeURL(esc), "hello world/a?b=c");
 
   // EscOnlyASCII декодирует только ASCII %20, оставляя %D0%9F нетронутым

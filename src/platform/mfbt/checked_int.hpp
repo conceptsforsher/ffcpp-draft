@@ -131,11 +131,8 @@ constexpr bool IsModValid(T aLhs, T aRhs) noexcept {
 
 template <typename T>
 constexpr T NegateValue(T aValue) noexcept {
-  if constexpr (std::is_unsigned_v<T>) {
-    return static_cast<T>(0 - aValue);
-  } else {
-    return static_cast<T>(-aValue);
-  }
+  using UnsignedT = std::make_unsigned_t<T>;
+  return static_cast<T>(static_cast<UnsignedT>(0) - static_cast<UnsignedT>(aValue));
 }
 
 template <typename T>
@@ -258,8 +255,10 @@ class CheckedInt {
 
   // Унарный минус с проверкой переполнения (в т.ч. min для знаковых, != 0 для беззнаковых).
   constexpr CheckedInt operator-() const noexcept {
-    return CheckedInt(detail::NegateValue(mValue),
-                      mIsValid && detail::IsNegateValid(mValue));
+    if (!mIsValid || !detail::IsNegateValid(mValue)) {
+      return CheckedInt(static_cast<T>(0), false);
+    }
+    return CheckedInt(detail::NegateValue(mValue), true);
   }
 
   constexpr CheckedInt& operator++() noexcept {
@@ -319,15 +318,15 @@ class CheckedInt {
   bool mIsValid;
 
   template <typename U>
-  friend constexpr CheckedInt<U> operator+(const CheckedInt<U>&, const CheckedInt<U>&);
+  friend constexpr CheckedInt<U> operator+(const CheckedInt<U>&, const CheckedInt<U>&) noexcept;
   template <typename U>
-  friend constexpr CheckedInt<U> operator-(const CheckedInt<U>&, const CheckedInt<U>&);
+  friend constexpr CheckedInt<U> operator-(const CheckedInt<U>&, const CheckedInt<U>&) noexcept;
   template <typename U>
-  friend constexpr CheckedInt<U> operator*(const CheckedInt<U>&, const CheckedInt<U>&);
+  friend constexpr CheckedInt<U> operator*(const CheckedInt<U>&, const CheckedInt<U>&) noexcept;
   template <typename U>
-  friend constexpr CheckedInt<U> operator/(const CheckedInt<U>&, const CheckedInt<U>&);
+  friend constexpr CheckedInt<U> operator/(const CheckedInt<U>&, const CheckedInt<U>&) noexcept;
   template <typename U>
-  friend constexpr CheckedInt<U> operator%(const CheckedInt<U>&, const CheckedInt<U>&);
+  friend constexpr CheckedInt<U> operator%(const CheckedInt<U>&, const CheckedInt<U>&) noexcept;
 };
 
 template <typename T>

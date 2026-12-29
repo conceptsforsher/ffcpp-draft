@@ -91,7 +91,7 @@ T(dom_tree) { auto root=std::make_unique<GeckoNode>(); root->tag_name_="html"; a
 T(stylist_create) { Stylist s; EQ(s.stylesheet_count(),0); }
 T(stylist_memory) { for(int i=0;i<50;++i){Stylist s;} OK(true); }
 T(sharing_cache) { StyleSharingCache c; EQ(c.size(),0); c.clear(); }
-T(traversal_create) { StyleTraversal t; OK(true); }
+T(traversal_create) { StyleTraversal t; (void)t; OK(true); }
 T(driver_create) { StyleDriver d; d.handle_viewport_change(1024,768); }
 T(transform_matrix) { auto m=multiply_matrices({1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1},{2,0,0,0,0,2,0,0,0,0,2,0,0,0,0,1}); EQ(m[0],2); EQ(m[5],2); }
 T(decompose_identity) { auto d=decompose_matrix({1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}); EQ(d.translate[0],0); EQ(d.scale[0],1); }

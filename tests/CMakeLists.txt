@@ -87,3 +87,7 @@ add_test(NAME extensions_test COMMAND extensions_test)
 add_executable(wpt_conformance_test wpt_conformance_test.cpp)
 target_link_libraries(wpt_conformance_test PRIVATE chrome)
 add_test(NAME wpt_conformance_test COMMAND wpt_conformance_test)
+
+add_executable(fission_multiprocess_test fission_multiprocess_test.cpp)
+target_link_libraries(fission_multiprocess_test PRIVATE chrome)
+add_test(NAME fission_multiprocess_test COMMAND fission_multiprocess_test)

@@ -86,7 +86,7 @@ void TestCheckedInt() {
     CheckedInt<uint32_t> max_u(std::numeric_limits<uint32_t>::max());
     CheckedInt<uint32_t> zero_u(0u);
     CheckedInt<uint32_t> one_u(1u);
-    CHECK((max_u + one_u).isValid());
+    CHECK(!(max_u + one_u).isValid());
     CHECK(!(max_u + one_u + one_u).isValid());
     CHECK(!(zero_u - one_u).isValid());
     CHECK(!(-one_u).isValid());
@@ -498,8 +498,9 @@ void TestEventLoopAndThreadPool() {
 
     CHECK(loop.RunOnce());
     CHECK(log.size() == 5u && log[4] == "macro2");
-    CHECK(!loop.RunOnce() == false || log.size() == 5u);  // Проверим завершение ниже в отдельном тесте.
+    CHECK(loop.RunPending() == 0u);
     loop.Stop();
+    CHECK(!loop.RunOnce());
   }
 
   // RunPending не ждёт будущих таймеров; RunUntilIdle дожидается.

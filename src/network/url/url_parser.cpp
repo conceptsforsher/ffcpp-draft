@@ -224,7 +224,8 @@ Result BaseUrlParser::ParseAuthority(const char* auth, int32_t authLen,
   return Result::Ok;
 }
 
-Result BaseUrlParser::ParseUserInfo(const char* userinfo, int32_t userinfoLen,
+Result BaseUrlParser::ParseUserInfo(const char* /*userinfo*/,
+                                    int32_t /*userinfoLen*/,
                                     uint32_t* usernamePos,
                                     int32_t* usernameLen,
                                     uint32_t* passwordPos,
@@ -234,8 +235,8 @@ Result BaseUrlParser::ParseUserInfo(const char* userinfo, int32_t userinfoLen,
   return Result::Ok;
 }
 
-Result BaseUrlParser::ParseServerInfo(const char* serverinfo,
-                                      int32_t serverinfoLen,
+Result BaseUrlParser::ParseServerInfo(const char* /*serverinfo*/,
+                                      int32_t /*serverinfoLen*/,
                                       uint32_t* hostnamePos,
                                       int32_t* hostnameLen, int32_t* port) {
   SET_RESULT(hostname, 0, -1);
@@ -387,13 +388,14 @@ Result BaseUrlParser::ParseFileName(const char* filename, int32_t filenameLen,
 // nsNoAuthURLParser implementation
 //----------------------------------------------------------------------------
 
-Result NoAuthUrlParser::ParseAuthority(const char* auth, int32_t authLen,
-                                       uint32_t* usernamePos,
-                                       int32_t* usernameLen,
-                                       uint32_t* passwordPos,
-                                       int32_t* passwordLen,
-                                       uint32_t* hostnamePos,
-                                       int32_t* hostnameLen, int32_t* port) {
+Result NoAuthUrlParser::ParseAuthority(const char* /*auth*/, int32_t /*authLen*/,
+                                       uint32_t* /*usernamePos*/,
+                                       int32_t* /*usernameLen*/,
+                                       uint32_t* /*passwordPos*/,
+                                       int32_t* /*passwordLen*/,
+                                       uint32_t* /*hostnamePos*/,
+                                       int32_t* /*hostnameLen*/,
+                                       int32_t* /*port*/) {
   // Gecko: MOZ_ASSERT_UNREACHABLE("Shouldn't parse auth in a NoAuthURL!");
   return Result::ErrorUnexpected;
 }

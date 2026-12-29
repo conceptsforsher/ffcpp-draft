@@ -2,6 +2,7 @@
 
 add_library(chrome STATIC
     chrome.cpp
+    fission_content_process.cpp
 )
 
 target_include_directories(chrome
@@ -12,6 +13,7 @@ target_include_directories(chrome
 target_link_libraries(chrome
     PUBLIC
         compositor
+        ipc
         js
         layout
         network

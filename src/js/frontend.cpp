@@ -515,7 +515,7 @@ std::vector<Token> TokenizeJs(std::string_view src) {
     else if (matchStr("**=")) { tok.kind = TokKind::StarStarEq; i += 3; }
     else if (matchStr("&&=")) { tok.kind = TokKind::AmpAmpEq; i += 3; }
     else if (matchStr("||=")) { tok.kind = TokKind::PipePipeEq; i += 3; }
-    else if (matchStr("??=")) { tok.kind = TokKind::NullishEq; i += 3; }
+    else if (matchStr("?""?=")) { tok.kind = TokKind::NullishEq; i += 3; }
     else if (matchStr("<<=")) { tok.kind = TokKind::ShlEq; i += 3; }
     else if (matchStr(">>=")) { tok.kind = TokKind::ShrEq; i += 3; }
     else if (matchStr("=>")) { tok.kind = TokKind::Arrow; i += 2; }

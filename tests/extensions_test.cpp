@@ -91,7 +91,7 @@ void TestExtensionLifecycleInjectionAndWebRequest() {
   auto extId = mgr.installFromJson(
       manifest,
       {
-          {"dark.css", "body { background-color: #102030; }"},
+          {"dark.css", "body { background-color: #102030 !important; }"},
           {"inject.js", "document.getElementById('tag').textContent = 'InjectedByExt';"},
       },
       &err);

@@ -57,7 +57,7 @@ bool IsSpecialScheme(std::string_view scheme) {
          scheme == "wss" || scheme == "ftp" || scheme == "file";
 }
 
-bool IsCannotBeABaseUrlScheme(std::string_view scheme) {
+[[maybe_unused]] bool IsCannotBeABaseUrlScheme(std::string_view scheme) {
   return scheme == "javascript" || scheme == "data" || scheme == "about" ||
          scheme == "vbscript" || scheme == "mailto";
 }
@@ -233,8 +233,6 @@ int32_t ValidateIPv4Number(std::string_view host, int32_t bases[4],
 bool ParseIPv6Segments(std::string_view addr, std::array<uint16_t, 8>& segs) {
   if (addr.size() < 2) return false;
   segs.fill(0);
-  size_t pos = 0;
-  const size_t len = addr.size();
 
   // Поиск "::".
   const size_t dcolon = addr.find("::");
@@ -354,7 +352,7 @@ std::string RemoveDotSegments(std::string_view input) {
 }
 
 // Кодирование компонентов пути/query/ref согласно WHATWG path percent-encode set.
-std::string EncodePathSegment(std::string_view seg, bool isFirstSegment) {
+[[maybe_unused]] std::string EncodePathSegment(std::string_view seg, bool isFirstSegment) {
   static constexpr char kHex[] = "0123456789ABCDEF";
   std::string out;
   out.reserve(seg.size());
@@ -428,7 +426,7 @@ bool IsValidSchemeStr(std::string_view scheme) {
 }
 
 // Проверка и канонизация ASCII-хоста (IPv4/IPv6/домен).
-bool NormalizeHost(std::string_view rawHost, bool isSpecial, bool allowEmpty,
+bool NormalizeHost(std::string_view rawHost, bool /*isSpecial*/, bool allowEmpty,
                    std::string& out) {
   out.clear();
   if (rawHost.empty()) {
@@ -1212,7 +1210,7 @@ std::string StandardUrl::FileExtension() const {
   if (fn.back() != '.') {
     for (size_t i = fn.size() - 1; i > 0; --i) {
       if (fn[i] == '.') {
-        return fn.substr(i);
+        return fn.substr(i + 1);
       }
     }
   }
