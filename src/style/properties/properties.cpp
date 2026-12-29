@@ -631,7 +631,7 @@ std::vector<std::pair<std::string, std::string>> expand_shorthand(
     std::string timing = "ease";
     bool haveTiming = false;
     for (const auto& layer : layers) {
-      auto ltoks = SplitTokens(layer);
+      auto ltoks = SplitWhitespaceTopLevel(layer);
       std::string lProp = "all";
       std::string lDur;
       std::string lDelay;
