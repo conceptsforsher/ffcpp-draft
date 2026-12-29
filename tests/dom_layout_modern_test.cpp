@@ -53,7 +53,7 @@ void CollectDisplayTexts(const webrender::BuiltDisplayList& dl,
 void TestCssPseudoElementsAndCounters() {
   chrome::BrowserEngine engine(800, 600);
   auto* tab = engine.openTab("about:blank");
-  tab->loadHtml(R"(<!doctype html>
+  tab->loadHtml(R"HTML(<!doctype html>
 <html><head><style>
   body { counter-reset: step; }
   .item { display: block; counter-increment: step; }
@@ -63,7 +63,7 @@ void TestCssPseudoElementsAndCounters() {
   <div id="i1" class="item" data-tag="alpha">First</div>
   <div id="i2" class="item" data-tag="beta">Second</div>
   <div id="i3" class="item" data-tag="gamma">Third</div>
-</body></html>)", "https://example.com/pseudo");
+</body></html>)HTML", "https://example.com/pseudo");
 
   auto* el1 = tab->window().document().getElementById("i1");
   auto* el2 = tab->window().document().getElementById("i2");
