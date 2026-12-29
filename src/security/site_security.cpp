@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <ctime>
+#include <limits>
 #include <sstream>
 
 #include "security/webcrypto.hpp"
@@ -237,7 +238,16 @@ void HstsService::setHost(std::string_view host, int64_t maxAgeSec,
   }
   HstsEntry e;
   e.host = norm;
-  e.expirySec = nowSec + maxAgeSec;
+  // Защита от знакового переполнения при сложении nowSec + maxAgeSec
+  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMinI64 = std::numeric_limits<int64_t>::min();
+  if (nowSec > 0 && maxAgeSec > kMaxI64 - nowSec) {
+    e.expirySec = kMaxI64;
+  } else if (nowSec < 0 && maxAgeSec < kMinI64 - nowSec) {
+    e.expirySec = kMinI64;
+  } else {
+    e.expirySec = nowSec + maxAgeSec;
+  }
   e.includeSubDomains = includeSubDomains;
   e.preloaded = false;
   mDynamicEntries[norm] = std::move(e);
@@ -373,7 +383,10 @@ size_t HstsService::deserializeState(std::string_view data, int64_t nowSec) {
 
 uint64_t PasswordManager::addLogin(LoginEntry entry) {
   if (entry.id == 0) entry.id = mNextId++;
-  else if (entry.id >= mNextId) mNextId = entry.id + 1;
+  else if (entry.id >= mNextId &&
+           entry.id < std::numeric_limits<uint64_t>::max()) {
+    mNextId = entry.id + 1;
+  }
   if (entry.createdAtSec == 0) {
     entry.createdAtSec = static_cast<int64_t>(std::time(nullptr));
   }
@@ -490,7 +503,7 @@ bool PasswordManager::importEncryptedJson(std::string_view json,
   int64_t iterations = 0;
   std::string saltB64;
   if (!findTopInt("iterations", iterations) || iterations < 1000 ||
-      !findTopStr("salt", saltB64)) {
+      iterations > 10000000 || !findTopStr("salt", saltB64)) {
     return false;
   }
   auto salt = crypto::Base64Decode(saltB64);
@@ -569,7 +582,9 @@ bool PasswordManager::importEncryptedJson(std::string_view json,
   }
 
   mLogins = std::move(decoded);
-  mNextId = std::max<uint64_t>(mNextId, maxId + 1);
+  if (maxId < std::numeric_limits<uint64_t>::max()) {
+    mNextId = std::max<uint64_t>(mNextId, maxId + 1);
+  }
   return true;
 }
 
