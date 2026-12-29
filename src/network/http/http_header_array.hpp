@@ -45,6 +45,7 @@ std::string ToLowerAscii(std::string_view s);
 class HeaderAtom {
  public:
   HeaderAtom() = default;
+  explicit HeaderAtom(const char* name) : mName(name ? name : "") {}
   explicit HeaderAtom(std::string_view name) : mName(name) {}
   explicit HeaderAtom(std::string name) : mName(std::move(name)) {}
 
