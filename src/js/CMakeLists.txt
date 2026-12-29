@@ -9,6 +9,7 @@ add_library(js STATIC
     dom_bridge.cpp
     web_apis.cpp
     web_workers_apis.cpp
+    streams_xhr_sse.cpp
 )
 
 target_include_directories(js
@@ -28,3 +29,8 @@ target_link_libraries(js
     PRIVATE
         ffcpp_warnings
 )
+
+if(ZLIB_FOUND)
+    target_link_libraries(js PUBLIC ZLIB::ZLIB)
+    target_compile_definitions(js PUBLIC FFCPP_HAS_ZLIB=1)
+endif()

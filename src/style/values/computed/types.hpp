@@ -70,6 +70,7 @@ struct ComputedValues {
   specified::LengthPercentage min_height{specified::LengthPercentage::px(0.0f)};
   std::optional<specified::LengthPercentage> max_width;
   std::optional<specified::LengthPercentage> max_height;
+  float aspect_ratio{0.0f};  // > 0 означает width / height (CSS Sizing Level 4)
 
   // Отступы и позиционирование
   EdgeLengths margin{};
@@ -94,6 +95,8 @@ struct ComputedValues {
   color::RGBAColor background_color{color::RGBAColor::transparent()};
   std::string background_image;
   float opacity{1.0f};
+  std::string filter;          // CSS Filter Effects Level 1 (blur, grayscale, invert, sepia, brightness, contrast)
+  std::string mix_blend_mode;  // CSS Compositing Level 1 (normal, multiply, screen, overlay, darken, lighten, difference)
   std::vector<BoxShadow> box_shadows;
   std::array<float, 16> transform{
       1, 0, 0, 0,
@@ -112,6 +115,7 @@ struct ComputedValues {
   bool line_height_normal{true};
   specified::TextAlign text_align{specified::TextAlign::Start};
   specified::WhiteSpace white_space{specified::WhiteSpace::Normal};
+  std::string text_overflow{"clip"};  // "clip" | "ellipsis"
   bool text_decoration_underline{false};
   bool text_decoration_line_through{false};
   float letter_spacing{0.0f};

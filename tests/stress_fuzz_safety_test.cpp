@@ -368,6 +368,42 @@ void FuzzNetworkSecurityAndStorage() {
   for (const char* bad : {"", "999999999999:{}", "-5:{}", "abc:{}", "2:{}"}) {
     (void)rdp.handleFramedPacket(bad);
   }
+
+  // Фаззинг WebExtensions MV3 declarativeNetRequest парсера и сопоставления правил
+  extensions::ExtensionManager extMgr;
+  for (const char* badDnr : {
+           "", "{", "[]", "[null, {}, {\"id\": -5}]",
+           "[{\"id\": 1, \"priority\": 999999, \"action\": {\"type\": \"block\"}, \"condition\": {\"urlFilter\": \"*****^^^^||\"}}]"}) {
+    auto rules = extensions::ParseDnrRulesJson(badDnr);
+    (void)rules;
+  }
+  auto eid = extMgr.installFromJson(
+      R"JSON({"manifest_version":3,"name":"FuzzDNR","version":"1.0","permissions":["declarativeNetRequest"]})JSON");
+  if (eid) {
+    extensions::DnrRule r;
+    r.id = 1;
+    r.priority = 1;
+    r.actionType = "block";
+    r.urlFilter = "||fuzz.test/*^";
+    (void)extMgr.addDnrRule(*eid, r);
+    for (int i = 0; i < 40; ++i) {
+      std::string u = "https://" + rng.mutate("sub.fuzz.test/path?q=1", 4);
+      (void)extMgr.evaluateWebRequest(u);
+    }
+  }
+
+  // Фаззинг CSS filter / mix-blend-mode / aspect-ratio / text-overflow + DecompressionStream на мусоре
+  chrome::BrowserTab ftab(99, 160, 120);
+  ftab.loadHtml(
+      "<!doctype html><html><head><style>"
+      "#f { width: 80px; aspect-ratio: 0 / 0; filter: blur(-5px) invert(999%) bogus(1); "
+      "mix-blend-mode: invalid; white-space: nowrap; text-overflow: ellipsis; }"
+      "</style></head><body><div id='f'>FuzzTextOverflowLongWord</div></body></html>",
+      "https://fuzz.local/");
+  (void)ftab.evalJs(
+      "var bad = new ReadableStream({ start: function(c){ c.enqueue(new Uint8Array([0x1f,0x8b,0,99,255])); c.close(); } });"
+      "var ds = new DecompressionStream('gzip');"
+      "bad.pipeTo(ds.writable).catch(function(){});");
   EXPECT_TRUE(true);
 }
 

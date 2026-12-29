@@ -38,6 +38,23 @@ struct ContentScriptSpec {
   bool allFrames{false};
 };
 
+// Правило Manifest V3 declarativeNetRequest (аналог ExtensionDNR.sys.mjs).
+struct DnrRule {
+  int id{0};
+  int priority{1};
+  std::string actionType;   // "block", "allow", "redirect", "upgradeScheme"
+  std::string redirectUrl;  // Для actionType == "redirect"
+  std::string urlFilter;    // Фильтр URL: подстрока, wildcard '*' или доменный якорь '||'
+  std::vector<std::string> requestDomains;
+  std::vector<std::string> excludedDomains;
+};
+
+struct DnrRulesetSpec {
+  std::string id;
+  bool enabled{true};
+  std::string path;
+};
+
 struct ExtensionManifest {
   int manifestVersion{3};
   std::string id;
@@ -47,6 +64,8 @@ struct ExtensionManifest {
   std::vector<std::string> permissions;
   MatchPatternSet hostPermissions;
   std::vector<ContentScriptSpec> contentScripts;
+  std::vector<DnrRulesetSpec> dnrRulesets;
+  std::vector<DnrRule> dnrRules;
 };
 
 struct WebRequestDecision {
@@ -66,7 +85,12 @@ struct LoadedExtension {
   std::unordered_map<std::string, std::string> files;
   // Изолированное хранилище browser.storage.local
   std::unordered_map<std::string, std::string> localStorage;
+  // Динамические правила declarativeNetRequest (updateDynamicRules)
+  std::vector<DnrRule> dynamicDnrRules;
 };
+
+// Парсинг массива правил MV3 declarativeNetRequest из JSON.
+std::vector<DnrRule> ParseDnrRulesJson(std::string_view rulesJson);
 
 // Парсинг и валидация manifest.json (MV2/MV3) через встроенный JSON-парсер JS.
 std::optional<ExtensionManifest> ParseExtensionManifestJson(
@@ -90,10 +114,13 @@ class ExtensionManager {
   // Проверка разрешения (например "storage", "webRequest", "tabs").
   bool hasPermission(std::string_view extId, std::string_view perm) const;
 
-  // Регистрация webRequest.onBeforeRequest фильтра.
+  // Регистрация webRequest.onBeforeRequest фильтра и правил MV3 declarativeNetRequest.
   bool registerWebRequestFilter(std::string_view extId,
                                 MatchPatternSet filter,
                                 WebRequestListener listener);
+  bool addDnrRule(std::string_view extId, DnrRule rule);
+  bool removeDnrRule(std::string_view extId, int ruleId);
+  std::vector<DnrRule> getDnrRules(std::string_view extId) const;
   WebRequestDecision evaluateWebRequest(std::string_view url) const;
 
   // Инъекция всех подходящих content_scripts (CSS и JS) в открытую вкладку.
@@ -110,6 +137,7 @@ class ExtensionManager {
   bool storageLocalSet(std::string_view extId, std::string key, std::string valueJson);
   std::optional<std::string> storageLocalGet(std::string_view extId,
                                              std::string_view key) const;
+  bool storageLocalRemove(std::string_view extId, std::string_view key);
 
   // browser.runtime.onMessage / sendMessage шина.
   void registerMessageListener(std::string_view extId, MessageListener listener);
@@ -118,6 +146,8 @@ class ExtensionManager {
                                          std::string_view payloadJson) const;
 
  private:
+  void InstallExtensionJsApi(chrome::BrowserTab& tab, const LoadedExtension& ext);
+
   struct WebRequestHook {
     std::string extId;
     MatchPatternSet filter;
@@ -127,6 +157,7 @@ class ExtensionManager {
   std::unordered_map<std::string, std::unique_ptr<LoadedExtension>> mExtensions;
   std::vector<WebRequestHook> mWebRequestHooks;
   std::unordered_map<std::string, MessageListener> mMessageListeners;
+  chrome::BrowserEngine* mEngine{nullptr};
   uint64_t mNextAutoId{1};
 };
 

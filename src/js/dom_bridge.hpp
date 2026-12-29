@@ -90,6 +90,7 @@ class DomBridge {
   void InstallWindowBindings();
   void InstallWebPlatformApis();
   void InstallWorkersAndRealtimeApis();
+  void InstallStreamsXhrAndSseApis();
   std::optional<FetchResponse> TryServiceWorkerFetch(const FetchRequest& req);
   std::optional<std::string> ResolveScriptSource(std::string_view url);
   JsObject* BuildDocumentObject();

@@ -196,6 +196,48 @@ bool TryParseLinearGradient(std::string_view bgImage, const Rect& bounds,
   return out.stops.size() >= 2;
 }
 
+webrender::MixBlendMode ParseCssBlendMode(std::string_view bm) noexcept {
+  if (bm == "multiply") return webrender::MixBlendMode::Multiply;
+  if (bm == "screen") return webrender::MixBlendMode::Screen;
+  if (bm == "overlay") return webrender::MixBlendMode::Overlay;
+  if (bm == "darken") return webrender::MixBlendMode::Darken;
+  if (bm == "lighten") return webrender::MixBlendMode::Lighten;
+  if (bm == "difference") return webrender::MixBlendMode::Difference;
+  return webrender::MixBlendMode::Normal;
+}
+
+std::vector<webrender::FilterOp> ParseCssFilterList(std::string_view filterStr) {
+  std::vector<webrender::FilterOp> ops;
+  if (filterStr.empty() || filterStr == "none") return ops;
+  size_t pos = 0;
+  while (pos < filterStr.size()) {
+    while (pos < filterStr.size() && std::isspace(static_cast<unsigned char>(filterStr[pos]))) {
+      ++pos;
+    }
+    size_t lp = filterStr.find('(', pos);
+    if (lp == std::string_view::npos) break;
+    size_t rp = filterStr.find(')', lp + 1);
+    if (rp == std::string_view::npos) break;
+    std::string fn(filterStr.substr(pos, lp - pos));
+    for (char& c : fn) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string arg(filterStr.substr(lp + 1, rp - lp - 1));
+    pos = rp + 1;
+
+    float v = std::strtof(arg.c_str(), nullptr);
+    bool isPct = (arg.find('%') != std::string::npos);
+    if (isPct && fn != "blur") v /= 100.0f;
+
+    if (fn == "blur") ops.push_back({webrender::FilterKind::Blur, std::max(0.0f, v)});
+    else if (fn == "brightness") ops.push_back({webrender::FilterKind::Brightness, std::max(0.0f, v)});
+    else if (fn == "contrast") ops.push_back({webrender::FilterKind::Contrast, std::max(0.0f, v)});
+    else if (fn == "grayscale") ops.push_back({webrender::FilterKind::Grayscale, std::clamp(v, 0.0f, 1.0f)});
+    else if (fn == "invert") ops.push_back({webrender::FilterKind::Invert, std::clamp(v, 0.0f, 1.0f)});
+    else if (fn == "sepia") ops.push_back({webrender::FilterKind::Sepia, std::clamp(v, 0.0f, 1.0f)});
+    else if (fn == "opacity") ops.push_back({webrender::FilterKind::Opacity, std::clamp(v, 0.0f, 1.0f)});
+  }
+  return ops;
+}
+
 std::string FormatCounterValue(int32_t value, std::string_view styleName) {
   std::string low(styleName);
   for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -583,6 +625,25 @@ void PresShell::LayoutText(LayoutBox& box, float maxWidth, float originX,
   auto flushLine = [&]() {
     if (lineStr.empty()) return;
     auto sz = webrender::swgl::MeasureText(lineStr, fontSize, fontWeight);
+    // CSS text-overflow: ellipsis при white-space: nowrap и переполнении контейнера
+    if (box.style.white_space == WhiteSpace::NoWrap &&
+        box.style.text_overflow == "ellipsis" && sz.width > availW && availW > 0.0f) {
+      std::string cut = lineStr;
+      while (cut.size() > 1) {
+        cut.pop_back();
+        std::string trial = cut + "...";
+        auto tsz = webrender::swgl::MeasureText(trial, fontSize, fontWeight);
+        if (tsz.width <= availW) {
+          lineStr = std::move(trial);
+          sz = tsz;
+          break;
+        }
+      }
+      if (lineStr.size() < 3 || lineStr.compare(lineStr.size() - 3, 3, "...") != 0) {
+        lineStr = "...";
+        sz = webrender::swgl::MeasureText(lineStr, fontSize, fontWeight);
+      }
+    }
     float x = originX;
     if (box.style.text_align == TextAlign::Center && sz.width < availW) {
       x += (availW - sz.width) * 0.5f;
@@ -828,6 +889,8 @@ void PresShell::LayoutBlock(LayoutBox& box, float containingW,
   if (!s.height.is_auto) {
     box.contentBox.height =
         ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH);
+  } else if (s.aspect_ratio > 0.0f && box.contentBox.width > 0.0f) {
+    box.contentBox.height = std::max(autoHeight, box.contentBox.width / s.aspect_ratio);
   } else {
     box.contentBox.height = autoHeight;
   }
@@ -1490,12 +1553,18 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
     }
   }
 
+  auto parsedFilters = ParseCssFilterList(s.filter);
+  auto parsedBlend = ParseCssBlendMode(s.mix_blend_mode);
   bool needsStacking = (s.opacity < 0.999f) || s.has_transform ||
+                       !parsedFilters.empty() ||
+                       parsedBlend != webrender::MixBlendMode::Normal ||
                        extraDx != 0.0f || extraDy != 0.0f;
   if (needsStacking) {
     webrender::PushStackingContextItem sc;
     sc.bounds = box.borderBox().toWr();
     sc.opacity = s.opacity;
+    sc.blendMode = parsedBlend;
+    sc.filters = std::move(parsedFilters);
     if (s.has_transform) sc.transform.m = s.transform;
     sc.transform.m[3] += extraDx;
     sc.transform.m[7] += extraDy;

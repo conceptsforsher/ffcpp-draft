@@ -3138,8 +3138,9 @@ void DomBridge::InstallWebPlatformApis() {
         return Value::Object(wrapped);
       })));
 
-  // Подключаем WebSocket, BroadcastChannel, Web Workers, CacheStorage и ServiceWorker
+  // Подключаем WebSocket, BroadcastChannel, Web Workers, CacheStorage, ServiceWorker, Streams, XHR и SSE
   InstallWorkersAndRealtimeApis();
+  InstallStreamsXhrAndSseApis();
 }
 
 }  // namespace js

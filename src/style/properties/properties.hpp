@@ -148,6 +148,10 @@ enum class PropertyId : uint16_t {
   table_layout,
   border_collapse,
   border_spacing,
+  filter,
+  mix_blend_mode,
+  text_overflow,
+  aspect_ratio,
   COUNT,
 };
 

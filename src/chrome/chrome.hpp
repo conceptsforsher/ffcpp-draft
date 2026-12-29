@@ -191,6 +191,28 @@ class DownloadManager {
 };
 
 //-----------------------------------------------------------------------------
+// OriginAttributes — Multi-Account Containers, Private Browsing и dFPI
+// (архитектурный перевод caps/OriginAttributes.h из Mozilla Firefox)
+//-----------------------------------------------------------------------------
+
+inline constexpr uint32_t kContainerDefault = 0;
+inline constexpr uint32_t kContainerPersonal = 1;
+inline constexpr uint32_t kContainerWork = 2;
+inline constexpr uint32_t kContainerBanking = 3;
+inline constexpr uint32_t kContainerShopping = 4;
+
+struct OriginAttributes {
+  uint32_t userContextId{kContainerDefault};
+  uint32_t privateBrowsingId{0};
+  std::string partitionKey;  // Total Cookie Protection (dFPI), напр. "(https,example.com)"
+
+  bool isPrivate() const noexcept { return privateBrowsingId > 0; }
+  bool operator==(const OriginAttributes&) const = default;
+  std::string suffix() const;
+  std::string cookieStoreId() const;
+};
+
+//-----------------------------------------------------------------------------
 // Вкладка браузера (BrowserTab) и контроллер (BrowserEngine)
 //-----------------------------------------------------------------------------
 
@@ -213,9 +235,13 @@ using DocumentLoadedHook = std::function<void(class BrowserTab& tab)>;
 
 class BrowserTab {
  public:
-  BrowserTab(uint64_t id, int width, int height);
+  BrowserTab(uint64_t id, int width, int height,
+             OriginAttributes originAttrs = {});
 
   uint64_t id() const noexcept { return mId; }
+  const OriginAttributes& originAttributes() const noexcept { return mOriginAttrs; }
+  bool isPrivate() const noexcept { return mOriginAttrs.isPrivate(); }
+  uint32_t userContextId() const noexcept { return mOriginAttrs.userContextId; }
   const std::string& url() const noexcept { return mWindow.document().url; }
   std::string title() const { return mWindow.document().title(); }
 
@@ -233,6 +259,7 @@ class BrowserTab {
   compositor::CompositeResult updateAndRender();
 
   // Выполнение произвольного JS в контексте вкладки с обновлением экрана.
+  js::Runtime& ensureJsRuntime();
   js::EvalResult evalJs(std::string_view code, bool rerender = true);
 
   // Интерактивность: клик (фокус + переход по <a>), движение мыши (:hover), прокрутка, анимации.
@@ -276,6 +303,7 @@ class BrowserTab {
   uint64_t mId{0};
   int mWidth{1280};
   int mHeight{720};
+  OriginAttributes mOriginAttrs;
   dom::Window mWindow;
   std::unique_ptr<js::Runtime> mJsRuntime;
   std::unique_ptr<js::DomBridge> mDomBridge;
@@ -294,13 +322,18 @@ class BrowserEngine {
  public:
   BrowserEngine(int viewportW = 1280, int viewportH = 720);
 
-  // Управление вкладками (TabBrowser).
+  // Управление вкладками (TabBrowser: обычные, приватные и контейнерные вкладки).
   BrowserTab* openTab(std::string_view initialUrl = "about:home");
+  BrowserTab* openPrivateTab(std::string_view initialUrl = "about:privatebrowsing");
+  BrowserTab* openContainerTab(uint32_t userContextId,
+                               std::string_view initialUrl = "about:home");
   bool closeTab(uint64_t tabId);
   bool selectTab(uint64_t tabId);
   BrowserTab* activeTab() noexcept;
   const BrowserTab* activeTab() const noexcept;
   const std::vector<std::unique_ptr<BrowserTab>>& tabs() const noexcept { return mTabs; }
+  size_t privateTabCount() const noexcept;
+  void clearPrivateBrowsingData();
 
   // Полная загрузка URL в активную или указанную вкладку (http/https/file/data/about).
   NavigationResult navigate(std::string_view url, BrowserTab* targetTab = nullptr);
@@ -330,7 +363,14 @@ class BrowserEngine {
   TrackingProtection& trackingProtection() noexcept { return mTracking; }
   PermissionManager& permissions() noexcept { return mPermissions; }
   network::cookie::CookieService& cookies() noexcept { return mCookies; }
+  network::cookie::CookieService& cookiesForTab(const BrowserTab& tab);
+  network::cookie::CookieService& cookiesForOriginAttributes(const OriginAttributes& oa);
+  network::cookie::CookieService& thirdPartyPartitionCookies(
+      const OriginAttributes& oa, std::string_view topLevelSite);
   network::cache::HttpCacheStorage& httpCache() noexcept { return mHttpCache; }
+  network::cache::HttpCacheStorage& httpCacheForTab(const BrowserTab& tab) noexcept;
+  network::http::HttpClient& httpClient() noexcept { return mHttpClient; }
+  const network::http::HttpClient& httpClient() const noexcept { return mHttpClient; }
   DownloadManager& downloads() noexcept { return mDownloads; }
   const DownloadManager& downloads() const noexcept { return mDownloads; }
   security::HstsService& hsts() noexcept { return mHsts; }
@@ -353,8 +393,11 @@ class BrowserEngine {
   void addDocumentLoadedHook(DocumentLoadedHook hook);
   bool isJavascriptEnabled() const noexcept;
   bool isTrackingProtectionEnabled() const noexcept;
+  bool isDfpiEnabled() const noexcept;
 
  private:
+  BrowserTab* OpenTabWithAttributes(std::string_view initialUrl,
+                                    OriginAttributes originAttrs);
   std::string ResolveRelativeUrl(std::string_view baseUrl, std::string_view rel) const;
   BeforeRequestDecision RunBeforeRequestHooks(std::string_view url) const;
   void NotifyDocumentLoaded(BrowserTab& tab);
@@ -383,7 +426,12 @@ class BrowserEngine {
   TrackingProtection mTracking;
   PermissionManager mPermissions;
   network::cookie::CookieService mCookies;
+  std::unordered_map<uint32_t, network::cookie::CookieService> mContainerCookies;
+  network::cookie::CookieService mPrivateCookies;
+  std::unordered_map<std::string, network::cookie::CookieService> mPartitionedCookies;
+  std::unordered_map<std::string, network::cookie::CookieService> mPrivatePartitionedCookies;
   network::cache::HttpCacheStorage mHttpCache;
+  network::cache::HttpCacheStorage mPrivateHttpCache;
   network::http::HttpClient mHttpClient;
   DownloadManager mDownloads;
   security::HstsService mHsts;

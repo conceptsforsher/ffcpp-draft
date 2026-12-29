@@ -146,7 +146,8 @@ std::vector<UrlbarSuggestion> PlacesDatabase::autocomplete(
     }
   }
   for (const char* about : {"about:home", "about:version", "about:networking",
-                            "about:config", "about:memory", "about:blank"}) {
+                            "about:config", "about:memory", "about:blank",
+                            "about:privatebrowsing"}) {
     std::string a(about);
     if (!q.empty() && a.find(q) != std::string::npos) {
       out.push_back({a, "Internal Page " + a, "about", 150.0});
@@ -505,13 +506,45 @@ bool PermissionManager::loadJson(std::string_view json) {
 }
 
 //-----------------------------------------------------------------------------
+// OriginAttributes (Containers, Private Browsing, dFPI)
+//-----------------------------------------------------------------------------
+
+std::string OriginAttributes::suffix() const {
+  std::vector<std::string> parts;
+  if (userContextId != kContainerDefault) {
+    parts.push_back("userContextId=" + std::to_string(userContextId));
+  }
+  if (privateBrowsingId != 0) {
+    parts.push_back("privateBrowsingId=" + std::to_string(privateBrowsingId));
+  }
+  if (!partitionKey.empty()) {
+    parts.push_back("partitionKey=" + partitionKey);
+  }
+  if (parts.empty()) return "";
+  std::string out = "^";
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) out.push_back('&');
+    out += parts[i];
+  }
+  return out;
+}
+
+std::string OriginAttributes::cookieStoreId() const {
+  if (isPrivate()) return "firefox-private";
+  if (userContextId == kContainerDefault) return "firefox-default";
+  return "firefox-container-" + std::to_string(userContextId);
+}
+
+//-----------------------------------------------------------------------------
 // BrowserTab
 //-----------------------------------------------------------------------------
 
-BrowserTab::BrowserTab(uint64_t id, int width, int height)
+BrowserTab::BrowserTab(uint64_t id, int width, int height,
+                       OriginAttributes originAttrs)
     : mId(id),
       mWidth(std::max(1, width)),
       mHeight(std::max(1, height)),
+      mOriginAttrs(std::move(originAttrs)),
       mCompositor(mWidth, mHeight) {
   mWindow.innerWidth = mWidth;
   mWindow.innerHeight = mHeight;
@@ -651,7 +684,7 @@ compositor::CompositeResult BrowserTab::updateAndRender() {
   return mCompositor.compositeFrame(mPresShell, webrender::ColorF::white());
 }
 
-js::EvalResult BrowserTab::evalJs(std::string_view code, bool rerender) {
+js::Runtime& BrowserTab::ensureJsRuntime() {
   if (!mJsRuntime) {
     mJsRuntime = std::make_unique<js::Runtime>();
     mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
@@ -678,9 +711,14 @@ js::EvalResult BrowserTab::evalJs(std::string_view code, bool rerender) {
       return webrender::swgl::EncodePng(fb);
     });
   }
-  auto res = mJsRuntime->evaluate(code);
-  mJsRuntime->runAllTimers();
-  mJsRuntime->drainMicrotasks();
+  return *mJsRuntime;
+}
+
+js::EvalResult BrowserTab::evalJs(std::string_view code, bool rerender) {
+  auto& rt = ensureJsRuntime();
+  auto res = rt.evaluate(code);
+  rt.runAllTimers();
+  rt.drainMicrotasks();
   if (rerender) updateAndRender();
   return res;
 }
@@ -871,9 +909,11 @@ bool BrowserTab::exportPdf(const std::string& path,
 BrowserEngine::BrowserEngine(int viewportW, int viewportH)
     : mViewportW(std::max(1, viewportW)),
       mViewportH(std::max(1, viewportH)),
-      mHttpCache(32U * 1024U * 1024U) {
+      mHttpCache(32U * 1024U * 1024U),
+      mPrivateHttpCache(16U * 1024U * 1024U) {
   mPrefs["browser.startup.homepage"] = "about:home";
   mPrefs["privacy.trackingprotection.enabled"] = "true";
+  mPrefs["network.cookie.cookieBehavior"] = "5";
   mPrefs["gfx.webrender.software"] = "true";
   mPrefs["javascript.enabled"] = "true";
   mPrefs["network.http.http2.enabled"] = "true";
@@ -886,8 +926,10 @@ BrowserEngine::BrowserEngine(int viewportW, int viewportH)
   mPlaces.addBookmark("Networking Diagnostics", "about:networking");
 }
 
-BrowserTab* BrowserEngine::openTab(std::string_view initialUrl) {
-  auto tab = std::make_unique<BrowserTab>(mNextTabId++, mViewportW, mViewportH);
+BrowserTab* BrowserEngine::OpenTabWithAttributes(std::string_view initialUrl,
+                                                 OriginAttributes originAttrs) {
+  auto tab = std::make_unique<BrowserTab>(mNextTabId++, mViewportW, mViewportH,
+                                          std::move(originAttrs));
   BrowserTab* raw = tab.get();
   raw->setFetchHandler([this, raw](const js::FetchRequest& req) {
     return HandleJsFetch(*raw, req);
@@ -904,12 +946,72 @@ BrowserTab* BrowserEngine::openTab(std::string_view initialUrl) {
   return raw;
 }
 
+BrowserTab* BrowserEngine::openTab(std::string_view initialUrl) {
+  return OpenTabWithAttributes(initialUrl, OriginAttributes{});
+}
+
+BrowserTab* BrowserEngine::openPrivateTab(std::string_view initialUrl) {
+  OriginAttributes oa;
+  oa.privateBrowsingId = 1;
+  return OpenTabWithAttributes(initialUrl, std::move(oa));
+}
+
+BrowserTab* BrowserEngine::openContainerTab(uint32_t userContextId,
+                                            std::string_view initialUrl) {
+  OriginAttributes oa;
+  oa.userContextId = userContextId;
+  return OpenTabWithAttributes(initialUrl, std::move(oa));
+}
+
+size_t BrowserEngine::privateTabCount() const noexcept {
+  size_t cnt = 0;
+  for (const auto& t : mTabs) {
+    if (t->isPrivate()) ++cnt;
+  }
+  return cnt;
+}
+
+void BrowserEngine::clearPrivateBrowsingData() {
+  mPrivateCookies.ClearAll();
+  mPrivatePartitionedCookies.clear();
+  mPrivateHttpCache.Clear();
+}
+
+network::cookie::CookieService& BrowserEngine::cookiesForOriginAttributes(
+    const OriginAttributes& oa) {
+  if (oa.isPrivate()) return mPrivateCookies;
+  if (oa.userContextId == kContainerDefault) return mCookies;
+  return mContainerCookies[oa.userContextId];
+}
+
+network::cookie::CookieService& BrowserEngine::cookiesForTab(const BrowserTab& tab) {
+  return cookiesForOriginAttributes(tab.originAttributes());
+}
+
+network::cookie::CookieService& BrowserEngine::thirdPartyPartitionCookies(
+    const OriginAttributes& oa, std::string_view topLevelSite) {
+  std::string key = oa.suffix() + "|" + ToLowerAscii(topLevelSite);
+  if (oa.isPrivate()) {
+    return mPrivatePartitionedCookies[key];
+  }
+  return mPartitionedCookies[key];
+}
+
+network::cache::HttpCacheStorage& BrowserEngine::httpCacheForTab(
+    const BrowserTab& tab) noexcept {
+  return tab.isPrivate() ? mPrivateHttpCache : mHttpCache;
+}
+
 bool BrowserEngine::closeTab(uint64_t tabId) {
   for (size_t i = 0; i < mTabs.size(); ++i) {
     if (mTabs[i]->id() == tabId) {
+      bool wasPrivate = mTabs[i]->isPrivate();
       mTabs.erase(mTabs.begin() + static_cast<ptrdiff_t>(i));
       if (mActiveIdx >= mTabs.size() && !mTabs.empty()) {
         mActiveIdx = mTabs.size() - 1;
+      }
+      if (wasPrivate && privateTabCount() == 0) {
+        clearPrivateBrowsingData();
       }
       return true;
     }
@@ -961,6 +1063,16 @@ bool BrowserEngine::isTrackingProtectionEnabled() const noexcept {
     return mLibPref.GetBool("privacy.trackingprotection.enabled", mTracking.enabled);
   }
   return mTracking.enabled;
+}
+
+bool BrowserEngine::isDfpiEnabled() const noexcept {
+  int32_t behavior = 5;  // По умолчанию в Firefox 130 включён Total Cookie Protection (dFPI)
+  if (mLibPref.TryGetInt("network.cookie.cookieBehavior", behavior)) {
+    return behavior == 5;
+  }
+  auto it = mPrefs.find("network.cookie.cookieBehavior");
+  if (it != mPrefs.end()) return it->second == "5";
+  return true;
 }
 
 BeforeRequestDecision BrowserEngine::RunBeforeRequestHooks(
@@ -1157,10 +1269,19 @@ js::FetchResponse BrowserEngine::HandleJsFetch(BrowserTab& tab,
   }
   std::string host = ExtractHost(fullUrl);
   std::string path = ExtractPath(fullUrl);
+  std::string firstPartyHost = ExtractHost(baseUrl);
   bool isHttps = (fullUrl.rfind("https://", 0) == 0);
   int64_t nowSec = NowEpochSec();
+  // Total Cookie Protection (dFPI): сторонние запросы используют изолированную
+  // по top-level сайту банку cookies; same-site — банку контейнера/приватного окна.
+  bool isThirdParty = !firstPartyHost.empty() && !host.empty() &&
+                      ToLowerAscii(firstPartyHost) != ToLowerAscii(host);
+  auto& cookieJar = (isThirdParty && isDfpiEnabled())
+                        ? thirdPartyPartitionCookies(tab.originAttributes(),
+                                                     firstPartyHost)
+                        : cookiesForTab(tab);
   std::string cookieHdr =
-      mCookies.GetCookieHeader(host, path, isHttps, true, true, nowSec);
+      cookieJar.GetCookieHeader(host, path, isHttps, true, true, nowSec);
   if (!cookieHdr.empty()) {
     (void)hreq.headers.SetHeader("Cookie", cookieHdr, false, HV::eVarietyRequestOverride);
   }
@@ -1182,7 +1303,7 @@ js::FetchResponse BrowserEngine::HandleJsFetch(BrowserTab& tab,
     std::string hn = entry.header.str();
     respHdrs.emplace_back(hn, entry.value);
     if (ToLowerAscii(hn) == "set-cookie") {
-      mCookies.SetCookieFromHeader(host, path, isHttps, entry.value, nowSec);
+      cookieJar.SetCookieFromHeader(host, path, isHttps, entry.value, nowSec);
     }
   }
 
@@ -1382,6 +1503,17 @@ std::string BrowserEngine::renderAboutPage(std::string_view aboutUrl) const {
     html << "</body></html>";
     return html.str();
   }
+  if (aboutUrl == "about:privatebrowsing") {
+    return R"(<!doctype html><html><head><title>Private Browsing — Firefox C++</title>
+<style>
+  body { margin: 0; padding: 40px; background-color: #25003e; color: #fbfbfe; font-size: 16px; }
+  h1 { color: #d8a0ff; font-size: 30px; margin-bottom: 16px; }
+  .card { background-color: #3a1259; padding: 20px; border-radius: 8px; max-width: 680px; }
+</style></head><body>
+  <h1>You are in a Private Window</h1>
+  <div class="card">Firefox C++ clears your private browsing cookies, partitioned storage, and HTTP cache automatically when all private tabs close, and excludes private tabs from history and session restore.</div>
+</body></html>)";
+  }
   if (aboutUrl == "about:memory") {
     std::ostringstream html;
     html << "<!doctype html><html><head><title>about:memory</title>"
@@ -1499,7 +1631,9 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
                                       true);
     NotifyDocumentLoaded(*tab);
     tab->window().history.pushState(url, tab->title(), "");
-    mPlaces.recordVisit(url, tab->title(), NowEpochSec(), true);
+    if (!tab->isPrivate()) {
+      mPlaces.recordVisit(url, tab->title(), NowEpochSec(), true);
+    }
     res.ok = true;
     res.httpStatus = 200;
     res.finalUrl = url;
@@ -1570,7 +1704,9 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
   bool isHttps = (url.rfind("https://", 0) == 0);
   int64_t nowSec = NowEpochSec();
 
-  // Проверяем свежий HTTP-кэш (RFC 9111) и вычисляем Referer по W3C Referrer Policy
+  // Проверяем свежий HTTP-кэш (изолирован для приватных вкладок) и Cookie Jar контейнера
+  auto& cookieJar = cookiesForTab(*tab);
+  auto& httpCacheRef = httpCacheForTab(*tab);
   network::cache::HeaderList reqHeaderList;
   std::vector<std::pair<std::string, std::string>> extraHeaders;
   std::string computedReferer = security::ComputeReferrer(prevUrl, url, prevRefPolicy);
@@ -1579,12 +1715,12 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     extraHeaders.emplace_back("Referer", computedReferer);
   }
   std::string cookieHdr =
-      mCookies.GetCookieHeader(host, path, isHttps, true, true, nowSec);
+      cookieJar.GetCookieHeader(host, path, isHttps, true, true, nowSec);
   if (!cookieHdr.empty()) {
     reqHeaderList.emplace_back("Cookie", cookieHdr);
     extraHeaders.emplace_back("Cookie", cookieHdr);
   }
-  auto cacheLookup = mHttpCache.Lookup(url, reqHeaderList, nowSec);
+  auto cacheLookup = httpCacheRef.Lookup(url, reqHeaderList, nowSec);
   if (cacheLookup.kind == network::cache::CacheLookupKind::FreshHit &&
       cacheLookup.entry) {
     std::string cachedMime = "text/html";
@@ -1599,7 +1735,9 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
         *tab, cacheLookup.entry->body, url, cachedMime, "", jsEnabled, true);
     NotifyDocumentLoaded(*tab);
     tab->window().history.pushState(url, tab->title(), "");
-    mPlaces.recordVisit(url, tab->title(), nowSec, true);
+    if (!tab->isPrivate()) {
+      mPlaces.recordVisit(url, tab->title(), nowSec, true);
+    }
     mNetworkLog.push_back({"GET", url, cacheLookup.entry->statusCode,
                            cacheLookup.entry->body.size(), true, false, 0.0});
     res.ok = true;
@@ -1640,14 +1778,14 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
       if (parsedPolicy != security::ReferrerPolicy::Empty) {
         respRefPolicy = parsedPolicy;
       }
-    } else if (hLow == "strict-transport-security" && isHttps) {
+    } else if (hLow == "strict-transport-security" && isHttps && !tab->isPrivate()) {
       mHsts.processHeader(host, entry.value, nowSec);
     } else if (hLow == "set-cookie") {
       std::istringstream iss(entry.value);
       std::string line;
       while (std::getline(iss, line)) {
         if (!line.empty()) {
-          mCookies.SetCookieFromHeader(host, path, isHttps, line, nowSec);
+          cookieJar.SetCookieFromHeader(host, path, isHttps, line, nowSec);
         }
       }
     }
@@ -1662,7 +1800,7 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     allowSniff = false;
   }
 
-  // Кэшируем сырой ответ в HttpCacheStorage (с декодированным текстом для HTML/текста)
+  // Кэшируем сырой ответ в соответствующий HttpCacheStorage (приватный или обычный)
   std::string effectiveMime =
       (!allowSniff && !hintMime.empty())
           ? ToLowerAscii(hintMime)
@@ -1671,15 +1809,17 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
       IsImageMime(effectiveMime)
           ? httpResp.body
           : DecodeTextPayload(httpResp.body, charsetHint);
-  mHttpCache.Store(url, httpResp.statusCode, reqHeaderList, respHeaderList,
-                   cacheBody, nowSec);
+  httpCacheRef.Store(url, httpResp.statusCode, reqHeaderList, respHeaderList,
+                     cacheBody, nowSec);
 
   res.mimeType = LoadSniffedPayload(*tab, httpResp.body, url, hintMime,
                                     charsetHint, jsEnabled, true, allowSniff,
                                     cspHeaders, cspReportOnlyHeaders, respRefPolicy);
   NotifyDocumentLoaded(*tab);
   tab->window().history.pushState(url, tab->title(), "");
-  mPlaces.recordVisit(url, tab->title(), nowSec, true);
+  if (!tab->isPrivate()) {
+    mPlaces.recordVisit(url, tab->title(), nowSec, true);
+  }
 
   res.ok = true;
   res.httpStatus = httpResp.statusCode;
@@ -1709,14 +1849,22 @@ NavigationResult BrowserEngine::reload(BrowserTab* targetTab) {
 std::string BrowserEngine::saveSessionJson() const {
   js::Runtime rt;
   js::JsObject* root = rt.newObject();
-  root->defineData("activeIndex", js::Value::Number(static_cast<double>(mActiveIdx)));
   std::vector<js::Value> tabVals;
-  for (const auto& t : mTabs) {
+  size_t savedActiveIdx = 0;
+  for (size_t i = 0; i < mTabs.size(); ++i) {
+    const auto& t = mTabs[i];
+    // Приватные вкладки никогда не сохраняются в sessionstore.json
+    if (t->isPrivate()) continue;
+    if (i == mActiveIdx) savedActiveIdx = tabVals.size();
     js::JsObject* o = rt.newObject();
     o->defineData("url", js::Value::String(t->url()));
     o->defineData("title", js::Value::String(t->title()));
+    o->defineData("userContextId",
+                  js::Value::Number(static_cast<double>(t->userContextId())));
     tabVals.push_back(js::Value::Object(o));
   }
+  root->defineData("activeIndex",
+                   js::Value::Number(static_cast<double>(savedActiveIdx)));
   root->defineData("tabs", js::Value::Object(rt.newArray(std::move(tabVals))));
   return js::JsonStringify(rt, js::Value::Object(root), 2);
 }
@@ -1734,7 +1882,12 @@ bool BrowserEngine::restoreSessionJson(std::string_view json) {
     for (const auto& tv : tabsVal.objVal->elements) {
       if (!tv.isObject()) continue;
       std::string url = tv.objVal->get("url", &rt, tv.objVal).toString();
-      openTab(url);
+      uint32_t ucid = tv.objVal->get("userContextId", &rt, tv.objVal).toUint32();
+      if (ucid != kContainerDefault) {
+        openContainerTab(ucid, url);
+      } else {
+        openTab(url);
+      }
     }
     size_t idx = static_cast<size_t>(v.objVal->get("activeIndex", &rt, v.objVal).toUint32());
     if (idx < mTabs.size()) mActiveIdx = idx;

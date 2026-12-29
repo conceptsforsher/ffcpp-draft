@@ -159,6 +159,10 @@ constexpr PropMeta kPropTable[] = {
     {PropertyId::table_layout, "table-layout", "auto", false, false},
     {PropertyId::border_collapse, "border-collapse", "separate", true, false},
     {PropertyId::border_spacing, "border-spacing", "0", true, false},
+    {PropertyId::filter, "filter", "none", false, false},
+    {PropertyId::mix_blend_mode, "mix-blend-mode", "normal", false, false},
+    {PropertyId::text_overflow, "text-overflow", "clip", false, false},
+    {PropertyId::aspect_ratio, "aspect-ratio", "auto", false, false},
 };
 
 static_assert(sizeof(kPropTable) / sizeof(kPropTable[0]) ==
@@ -1447,6 +1451,31 @@ void apply_property_to_computed(
   }
   if (name == "counter-increment") {
     out.counter_increment = (lv == "none") ? "" : val;
+    return;
+  }
+  if (name == "filter") {
+    out.filter = (lv == "none") ? "" : lv;
+    return;
+  }
+  if (name == "mix-blend-mode") {
+    out.mix_blend_mode = (lv == "normal") ? "" : lv;
+    return;
+  }
+  if (name == "text-overflow") {
+    out.text_overflow = lv;
+    return;
+  }
+  if (name == "aspect-ratio") {
+    if (lv == "auto" || lv.empty()) {
+      out.aspect_ratio = 0.0f;
+    } else if (auto slash = lv.find('/'); slash != std::string::npos) {
+      float num = std::strtof(Trim(lv.substr(0, slash)).c_str(), nullptr);
+      float den = std::strtof(Trim(lv.substr(slash + 1)).c_str(), nullptr);
+      out.aspect_ratio = (num > 0.0f && den > 0.0f) ? (num / den) : 0.0f;
+    } else {
+      float r = std::strtof(lv.c_str(), nullptr);
+      out.aspect_ratio = (r > 0.0f) ? r : 0.0f;
+    }
     return;
   }
 }
