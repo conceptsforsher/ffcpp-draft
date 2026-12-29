@@ -14,11 +14,11 @@ namespace {
 
 constexpr char kHexUpper[] = "0123456789ABCDEF";
 
-inline bool IsAsciiControl(unsigned char c) {
+constexpr bool IsAsciiControl(unsigned char c) {
   return c < 0x20u || c == 0x7Fu;
 }
 
-inline int HexValue(unsigned char c) {
+constexpr int HexValue(unsigned char c) {
   if (c >= '0' && c <= '9') {
     return static_cast<int>(c - '0');
   }
@@ -31,16 +31,16 @@ inline int HexValue(unsigned char c) {
   return -1;
 }
 
-inline bool IsHexDigit(unsigned char c) { return HexValue(c) >= 0; }
+constexpr bool IsHexDigit(unsigned char c) { return HexValue(c) >= 0; }
 
 // Классы символов RFC 3986.
-inline bool IsUnreserved(unsigned char c) {
+constexpr bool IsUnreserved(unsigned char c) {
   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
          (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
          c == '~';
 }
 
-inline bool IsSubDelim(unsigned char c) {
+constexpr bool IsSubDelim(unsigned char c) {
   switch (c) {
     case '!':
     case '$':

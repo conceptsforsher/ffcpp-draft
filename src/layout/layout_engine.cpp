@@ -234,6 +234,10 @@ std::unique_ptr<LayoutBox> PresShell::BuildFrameTree(
     box->kind = BoxKind::Canvas;
   } else if (tag == "img") {
     box->kind = BoxKind::Image;
+  } else if (tag == "input" || tag == "textarea" || tag == "select") {
+    box->kind = BoxKind::FormControl;
+  } else if (tag == "hr") {
+    box->kind = BoxKind::HorizontalRule;
   } else {
     switch (el.computedStyle.display) {
       case Display::Flex:
@@ -385,6 +389,48 @@ void PresShell::LayoutBlock(LayoutBox& box, float containingW,
     return;
   }
 
+  if (box.kind == BoxKind::HorizontalRule) {
+    float w = !s.width.is_auto
+                  ? ResolveSpecifiedWidth(box, containingW, mViewportW, mViewportH)
+                  : std::max(0.0f, containingW - box.margin.left - box.margin.right);
+    float h = !s.height.is_auto
+                  ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
+                  : 2.0f;
+    box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
+                      originY + box.margin.top + box.border.top + box.padding.top,
+                      w, h};
+    return;
+  }
+
+  if (box.kind == BoxKind::FormControl) {
+    auto* el = static_cast<dom::Element*>(box.node);
+    const std::string& tag = el->localName();
+    std::string type = el->getAttribute("type");
+    for (auto& c : type) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    float defW = 160.0f;
+    float defH = 26.0f;
+    if (tag == "textarea") {
+      defW = 240.0f;
+      defH = 64.0f;
+    } else if (type == "checkbox" || type == "radio") {
+      defW = 16.0f;
+      defH = 16.0f;
+    } else if (type == "hidden") {
+      defW = 0.0f;
+      defH = 0.0f;
+    }
+    float w = !s.width.is_auto
+                  ? ResolveSpecifiedWidth(box, containingW, mViewportW, mViewportH)
+                  : defW;
+    float h = !s.height.is_auto
+                  ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
+                  : defH;
+    box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
+                      originY + box.margin.top + box.border.top + box.padding.top,
+                      w, h};
+    return;
+  }
+
   if (box.kind == BoxKind::Image) {
     auto* el = static_cast<dom::Element*>(box.node);
     float natW = static_cast<float>(el->decodedImageWidth);
@@ -410,6 +456,48 @@ void PresShell::LayoutBlock(LayoutBox& box, float containingW,
     } else if (!hasW && hasH && natW > 0.0f && natH > 0.0f) {
       w = h * (natW / natH);
     }
+    box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
+                      originY + box.margin.top + box.border.top + box.padding.top,
+                      w, h};
+    return;
+  }
+
+  if (box.kind == BoxKind::HorizontalRule) {
+    float w = !s.width.is_auto
+                  ? ResolveSpecifiedWidth(box, containingW, mViewportW, mViewportH)
+                  : std::max(0.0f, containingW - box.margin.left - box.margin.right);
+    float h = !s.height.is_auto
+                  ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
+                  : 2.0f;
+    box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
+                      originY + box.margin.top + box.border.top + box.padding.top,
+                      w, h};
+    return;
+  }
+
+  if (box.kind == BoxKind::FormControl) {
+    auto* el = static_cast<dom::Element*>(box.node);
+    const std::string& tag = el->localName();
+    std::string type = el->getAttribute("type");
+    for (auto& c : type) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    float defW = 160.0f;
+    float defH = 26.0f;
+    if (tag == "textarea") {
+      defW = 240.0f;
+      defH = 64.0f;
+    } else if (type == "checkbox" || type == "radio") {
+      defW = 16.0f;
+      defH = 16.0f;
+    } else if (type == "hidden") {
+      defW = 0.0f;
+      defH = 0.0f;
+    }
+    float w = !s.width.is_auto
+                  ? ResolveSpecifiedWidth(box, containingW, mViewportW, mViewportH)
+                  : defW;
+    float h = !s.height.is_auto
+                  ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
+                  : defH;
     box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
                       originY + box.margin.top + box.border.top + box.padding.top,
                       w, h};
@@ -1132,6 +1220,61 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
       auto key = resources.addImage(el->decodedImageWidth, el->decodedImageHeight,
                                     el->decodedImageRgba);
       dl.pushImage(box.contentBox.toWr(), key, rad, 1.0f, box.hitTag);
+    }
+  } else if (box.kind == BoxKind::HorizontalRule) {
+    webrender::ColorF lineCol = s.color.alpha > 0.01f
+                                    ? ToWrColor(s.color)
+                                    : webrender::ColorF::fromU8(160, 160, 170);
+    dl.pushRect(box.contentBox.toWr(), lineCol, {}, box.hitTag);
+  } else if (box.kind == BoxKind::FormControl && box.node) {
+    auto* el = static_cast<dom::Element*>(box.node);
+    std::string type = el->getAttribute("type");
+    for (auto& c : type) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (type != "hidden" && !bb.toWr().isEmpty()) {
+      bool isRadio = (type == "radio");
+      bool isCheck = (type == "checkbox");
+      webrender::BorderRadius ctrlRad =
+          isRadio ? webrender::BorderRadius::uniform(bb.height * 0.5f)
+                  : webrender::BorderRadius::uniform(4.0f);
+      webrender::ColorF bg = s.background_color.alpha > 0.01f
+                                 ? ToWrColor(s.background_color)
+                                 : webrender::ColorF::fromU8(255, 255, 255);
+      dl.pushRect(bb.toWr(), bg, ctrlRad, box.hitTag);
+      webrender::BorderItem bi;
+      bi.bounds = bb.toWr();
+      bi.radius = ctrlRad;
+      webrender::BorderSideSpec side{1.0f, webrender::BorderStyle::Solid,
+                                     webrender::ColorF::fromU8(120, 120, 132)};
+      bi.top = bi.right = bi.bottom = bi.left = side;
+      dl.pushBorder(bi);
+
+      if (isCheck || isRadio) {
+        if (el->checked || el->hasAttribute("checked")) {
+          webrender::LayoutRect inner{bb.x + 3.0f, bb.y + 3.0f,
+                                      std::max(2.0f, bb.width - 6.0f),
+                                      std::max(2.0f, bb.height - 6.0f)};
+          dl.pushRect(inner, webrender::ColorF::fromU8(0, 96, 223),
+                      isRadio ? webrender::BorderRadius::uniform(inner.height * 0.5f)
+                              : webrender::BorderRadius::uniform(2.0f),
+                      box.hitTag);
+        }
+      } else {
+        std::string txt = !el->inputValue.empty() ? el->inputValue
+                                                  : el->getAttribute("value");
+        bool isPlaceholder = false;
+        if (txt.empty()) {
+          txt = el->getAttribute("placeholder");
+          isPlaceholder = true;
+        }
+        if (!txt.empty()) {
+          webrender::ColorF tcol =
+              isPlaceholder ? webrender::ColorF::fromU8(140, 140, 150)
+                            : ToWrColor(s.color);
+          dl.pushText({bb.x + 6.0f, bb.y + 5.0f}, txt,
+                      std::min(s.font_size, 14.0f), tcol, 400.0f, false, false,
+                      box.hitTag);
+        }
+      }
     }
   }
 

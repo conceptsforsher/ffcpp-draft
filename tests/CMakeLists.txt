@@ -83,3 +83,7 @@ add_test(NAME wasm_test COMMAND wasm_test)
 add_executable(extensions_test extensions_test.cpp)
 target_link_libraries(extensions_test PRIVATE extensions)
 add_test(NAME extensions_test COMMAND extensions_test)
+
+add_executable(wpt_conformance_test wpt_conformance_test.cpp)
+target_link_libraries(wpt_conformance_test PRIVATE chrome)
+add_test(NAME wpt_conformance_test COMMAND wpt_conformance_test)

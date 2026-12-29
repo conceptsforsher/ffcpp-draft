@@ -25,6 +25,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "dom/html_parser.hpp"
 #include "platform/encoding/encoding_rs.hpp"
 #include "security/origin.hpp"
 #include "security/webcrypto.hpp"
@@ -1066,6 +1067,165 @@ void DomBridge::InstallWebPlatformApis() {
         return Value::Object(prom);
       })));
   defGlobal("WebAssembly", Value::Object(wasmObj));
+
+  // 15. CustomEvent(type, { detail, bubbles, cancelable })
+  defGlobal("CustomEvent", Value::Object(mRt.newNativeFunction(
+      "CustomEvent", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string type = a.empty() ? "" : a[0].toString();
+        bool bubbles = false;
+        bool cancelable = false;
+        Value detail = Value::Null();
+        if (a.size() >= 2 && a[1].isObject() && a[1].objVal) {
+          bubbles = a[1].objVal->get("bubbles", &rt, a[1].objVal).toBoolean();
+          cancelable = a[1].objVal->get("cancelable", &rt, a[1].objVal).toBoolean();
+          Value d = a[1].objVal->get("detail", &rt, a[1].objVal);
+          if (!d.isUndefined()) detail = d;
+        }
+        auto* obj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+        obj->hostTag = "OwnedEvent";
+        obj->defineData("type", Value::String(type));
+        obj->defineData("bubbles", Value::Bool(bubbles));
+        obj->defineData("cancelable", Value::Bool(cancelable));
+        obj->defineData("defaultPrevented", Value::Bool(false));
+        obj->defineData("detail", detail);
+        return Value::Object(obj);
+      })));
+
+  // 16. DOMParser (new DOMParser().parseFromString(html, "text/html"))
+  defGlobal("DOMParser", Value::Object(mRt.newNativeFunction(
+      "DOMParser", [this](Runtime& rt, Value, const std::vector<Value>&) {
+        auto* parser = rt.newObject();
+        parser->defineData("parseFromString", Value::Object(rt.newNativeFunction(
+            "parseFromString", [this](Runtime& r, Value, const std::vector<Value>& args) {
+              std::string html = args.empty() ? "" : args[0].toString();
+              auto parsedDoc = std::shared_ptr<dom::Document>(
+                  dom::ParseHtmlDocument(html, "about:blank"));
+              auto* dObj = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+              dObj->hostPtr = parsedDoc.get();
+              dObj->hostTag = "ParsedDocument";
+              dObj->hostGetter = [this, parsedDoc](Runtime&, const std::string& k) -> std::optional<Value> {
+                if (k == "title") return Value::String(parsedDoc->title());
+                if (k == "body") return Value::Object(wrapElement(parsedDoc->body()));
+                if (k == "documentElement") return Value::Object(wrapElement(parsedDoc->documentElement()));
+                return std::nullopt;
+              };
+              dObj->defineData("querySelector", Value::Object(r.newNativeFunction(
+                  "querySelector", [this, parsedDoc](Runtime&, Value, const std::vector<Value>& qa) {
+                    if (qa.empty()) return Value::Null();
+                    return Value::Object(wrapElement(parsedDoc->querySelector(qa[0].toString())));
+                  })));
+              dObj->defineData("querySelectorAll", Value::Object(r.newNativeFunction(
+                  "querySelectorAll", [this, parsedDoc](Runtime& rt2, Value, const std::vector<Value>& qa) {
+                    std::vector<Value> list;
+                    if (!qa.empty()) {
+                      for (auto* el : parsedDoc->querySelectorAll(qa[0].toString())) {
+                        list.push_back(Value::Object(wrapElement(el)));
+                      }
+                    }
+                    return Value::Object(rt2.newArray(std::move(list)));
+                  })));
+              dObj->defineData("getElementById", Value::Object(r.newNativeFunction(
+                  "getElementById", [this, parsedDoc](Runtime&, Value, const std::vector<Value>& qa) {
+                    if (qa.empty()) return Value::Null();
+                    return Value::Object(wrapElement(parsedDoc->getElementById(qa[0].toString())));
+                  })));
+              return Value::Object(dObj);
+            })));
+        return Value::Object(parser);
+      })));
+
+  // 17. XMLHttpRequest (поверх подключённого FetchHandler / data: URI)
+  defGlobal("XMLHttpRequest", Value::Object(mRt.newNativeFunction(
+      "XMLHttpRequest", [this](Runtime& rt, Value, const std::vector<Value>&) {
+        struct XhrState {
+          std::string method{"GET"};
+          std::string url;
+          std::vector<std::pair<std::string, std::string>> reqHeaders;
+          std::vector<std::pair<std::string, std::string>> respHeaders;
+          int readyState{0};
+          uint16_t status{0};
+          std::string statusText;
+          std::string responseText;
+        };
+        auto st = std::make_shared<XhrState>();
+        auto* xhr = rt.newObject();
+        xhr->defineData("readyState", Value::Number(0));
+        xhr->defineData("status", Value::Number(0));
+        xhr->defineData("statusText", Value::String(""));
+        xhr->defineData("responseText", Value::String(""));
+        xhr->defineData("onload", Value::Null());
+        xhr->defineData("onerror", Value::Null());
+        xhr->defineData("onreadystatechange", Value::Null());
+
+        xhr->defineData("open", Value::Object(rt.newNativeFunction(
+            "open", [st, xhr](Runtime&, Value, const std::vector<Value>& a) {
+              if (a.size() >= 2) {
+                st->method = ToUpperAscii(a[0].toString());
+                st->url = a[1].toString();
+                st->readyState = 1;
+                xhr->set("readyState", Value::Number(1));
+              }
+              return Value::Undefined();
+            })));
+        xhr->defineData("setRequestHeader", Value::Object(rt.newNativeFunction(
+            "setRequestHeader", [st](Runtime&, Value, const std::vector<Value>& a) {
+              if (a.size() >= 2) {
+                st->reqHeaders.emplace_back(a[0].toString(), a[1].toString());
+              }
+              return Value::Undefined();
+            })));
+        xhr->defineData("getResponseHeader", Value::Object(rt.newNativeFunction(
+            "getResponseHeader", [st](Runtime&, Value, const std::vector<Value>& a) {
+              if (a.empty()) return Value::Null();
+              std::string k = ToLowerAscii(a[0].toString());
+              for (const auto& [hk, hv] : st->respHeaders) {
+                if (ToLowerAscii(hk) == k) return Value::String(hv);
+              }
+              return Value::Null();
+            })));
+        xhr->defineData("send", Value::Object(rt.newNativeFunction(
+            "send", [this, st, xhr](Runtime& r, Value, const std::vector<Value>& a) {
+              FetchRequest req;
+              req.method = st->method;
+              req.url = st->url;
+              req.headers = st->reqHeaders;
+              if (!a.empty() && !a[0].isUndefined() && !a[0].isNull()) {
+                req.body = a[0].toString();
+              }
+              FetchResponse resp;
+              if (mFetchHandler) {
+                resp = mFetchHandler(req);
+              } else if (req.url.rfind("data:", 0) == 0) {
+                auto comma = req.url.find(',');
+                resp.ok = (comma != std::string::npos);
+                resp.status = resp.ok ? 200 : 400;
+                resp.statusText = resp.ok ? "OK" : "Bad Request";
+                if (resp.ok) resp.body = req.url.substr(comma + 1);
+              }
+              st->readyState = 4;
+              st->status = resp.status;
+              st->statusText = resp.statusText;
+              st->responseText = resp.body;
+              st->respHeaders = resp.headers;
+
+              xhr->set("readyState", Value::Number(4));
+              xhr->set("status", Value::Number(st->status));
+              xhr->set("statusText", Value::String(st->statusText));
+              xhr->set("responseText", Value::String(st->responseText));
+
+              Value onRsc = xhr->get("onreadystatechange", &r, xhr);
+              if (onRsc.isCallable()) r.call(onRsc, Value::Object(xhr), {});
+              if (resp.status > 0) {
+                Value onLoad = xhr->get("onload", &r, xhr);
+                if (onLoad.isCallable()) r.call(onLoad, Value::Object(xhr), {});
+              } else {
+                Value onErr = xhr->get("onerror", &r, xhr);
+                if (onErr.isCallable()) r.call(onErr, Value::Object(xhr), {});
+              }
+              return Value::Undefined();
+            })));
+        return Value::Object(xhr);
+      })));
 }
 
 }  // namespace js

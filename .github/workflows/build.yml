@@ -66,10 +66,16 @@ jobs:
           ./build-release/src/headless/firefox-headless \
             --url about:version \
             --window-size 800x600 \
+            --profile /tmp/ci_profile \
+            --user-pref "browser.startup.homepage=about:version" \
             --screenshot /tmp/ci_about_version.png \
             --eval-js "document.title" \
+            --dump-a11y \
+            --rdp-command '{"to":"root","type":"getDeviceDescription"}' \
             --dump-dom | grep -q "Firefox C++"
           test -s /tmp/ci_about_version.png
+          test -s /tmp/ci_profile/prefs.js
+          test -s /tmp/ci_profile/sessionstore.json
           python3 -c "d=open('/tmp/ci_about_version.png','rb').read(8); assert d[:4]==b'\x89PNG', d"
           ./build-release/src/browser/firefox-browser --headless --url about:home --screenshot /tmp/ci_home.png
           test -s /tmp/ci_home.png

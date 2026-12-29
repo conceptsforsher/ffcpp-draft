@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
     } else if (arg == "--url" && i + 1 < argc) {
       initialUrl = argv[++i];
     } else if (arg == "--version") {
-      std::cout << "Firefox-CPP Browser 128.0\n";
+      std::cout << "Firefox-CPP Browser 130.0 (Gecko/Stylo/SpiderMonkey-C++/Wasm/WebRender/X11)\n";
       return 0;
     } else if (!arg.empty() && arg[0] != '-') {
       initialUrl = std::string(arg);

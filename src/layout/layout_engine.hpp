@@ -57,6 +57,8 @@ enum class BoxKind : uint8_t {
   Text,
   Canvas,
   Image,
+  FormControl,
+  HorizontalRule,
   AnonymousBlock,
 };
 

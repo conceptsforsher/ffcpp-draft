@@ -7,5 +7,8 @@ add_executable(firefox-headless
 target_link_libraries(firefox-headless
     PRIVATE
         chrome
+        devtools
+        extensions
+        platform
         ffcpp_warnings
 )
