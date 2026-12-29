@@ -589,8 +589,8 @@ void TestMediaContainersMseAndWebAudio() {
 
   double rmsIn = 0.0, rmsOut = 0.0;
   for (size_t i = 512; i < 2048; ++i) {
-    rmsIn += uncomp.samples[i] * uncomp.samples[i];
-    rmsOut += compressed.samples[i] * compressed.samples[i];
+    rmsIn += uncomp.channelData[0][i] * uncomp.channelData[0][i];
+    rmsOut += compressed.channelData[0][i] * compressed.channelData[0][i];
   }
   rmsIn = std::sqrt(rmsIn / 1536.0);
   rmsOut = std::sqrt(rmsOut / 1536.0);

@@ -1053,19 +1053,18 @@ void DomBridge::InstallModernPlatformApis() {
               auto rendered = std::make_shared<media::AudioBuffer>(ctx->startRendering());
               auto* bufObj = r.newObject();
               bufObj->defineData("numberOfChannels", Value::Number(static_cast<double>(rendered->channels)));
-              bufObj->defineData("length", Value::Number(static_cast<double>(rendered->frameCount())));
+              bufObj->defineData("length", Value::Number(static_cast<double>(rendered->length)));
               bufObj->defineData("sampleRate", Value::Number(static_cast<double>(rendered->sampleRate)));
               bufObj->defineData("duration", Value::Number(rendered->durationSeconds()));
               bufObj->defineData("getChannelData", Value::Object(r.newNativeFunction(
                   "getChannelData", [rendered](Runtime& r2, Value, const std::vector<Value>& ga) {
                     size_t chIdx = ga.empty() ? 0 : static_cast<size_t>(std::max(0, ga[0].toInt32()));
-                    size_t frames = rendered->frameCount();
+                    size_t frames = rendered->length;
                     auto* ta = r2.newTypedArray(TypedArrayKind::Float32, frames);
-                    if (chIdx < rendered->channels && frames > 0) {
-                      for (size_t i = 0; i < frames; ++i) {
-                        float sample = rendered->samples[i * rendered->channels + chIdx];
-                        std::memcpy(ta->rawBytes.data() + i * 4, &sample, 4);
-                      }
+                    if (chIdx < rendered->channelData.size() && frames > 0) {
+                      const auto& chVec = rendered->channelData[chIdx];
+                      size_t n = std::min(frames, chVec.size());
+                      std::memcpy(ta->rawBytes.data(), chVec.data(), n * sizeof(float));
                     }
                     return Value::Object(ta);
                   })));
