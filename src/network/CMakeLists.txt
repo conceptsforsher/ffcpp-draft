@@ -3,6 +3,13 @@ add_library(network STATIC
     url/url_helper.cpp
     url/url_params.cpp
     url/url_parser.cpp
+    http/http_header_array.cpp
+    http/http_head.cpp
+    http/chunked_decoder.cpp
+    http/hpack.cpp
+    http/http2.cpp
+    http/http_client.cpp
+    websocket/websocket.cpp
 )
 target_include_directories(network PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(network PUBLIC ffcpp_warnings Threads::Threads)

@@ -74,9 +74,14 @@ def scan_file(path: str) -> list[str]:
     if stub_lines:
         issues.append(f"{rel}: маркеры заглушек в строках {stub_lines[:10]}")
 
-    # Проверка аномального дублирования (например, 80+ одинаковых шаблонных строк в одном файле)
+    # Проверка аномального дублирования (исключая подлинные статические таблицы данных)
+    hex_table_re = re.compile(r"^(?:0x[0-9a-fA-F<N>]+|\{|[0-9<N>uU,\s}\[\]\-\"\'\.]+)+$")
     for norm, cnt in norm_lines.most_common(3):
-        if cnt >= 80 and not norm.startswith(("case ", "{PropertyId::", "return ", "CHECK(")):
+        if (
+            cnt >= 80
+            and not norm.startswith(("case ", "{PropertyId::", "return ", "CHECK("))
+            and not hex_table_re.match(norm)
+        ):
             issues.append(
                 f"{rel}: подозрительное повторение ({cnt}x): {norm[:80]}"
             )
