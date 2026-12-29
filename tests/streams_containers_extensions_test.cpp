@@ -60,7 +60,7 @@ void TestContainersPrivateBrowsingAndDfpi() {
   server.RegisterRoute("GET", "/echo-cookie", [](const network::http::HttpServerRequest& req) {
     network::http::HttpServerResponse r;
     std::string ck;
-    (void)req.headers.GetHeader("Cookie", ck);
+    (void)req.headers.GetHeader(network::http::HeaderAtom("Cookie"), ck);
     using HV = network::http::HttpHeaderArray::HeaderVariety;
     (void)r.headers.SetHeader("Content-Type", "text/html; charset=utf-8", false, HV::eVarietyResponse);
     (void)r.headers.SetHeader("Cache-Control", "no-store", false, HV::eVarietyResponse);
@@ -86,7 +86,7 @@ void TestContainersPrivateBrowsingAndDfpi() {
   server.RegisterRoute("GET", "/tp-echo", [](const network::http::HttpServerRequest& req) {
     network::http::HttpServerResponse r;
     std::string ck;
-    (void)req.headers.GetHeader("Cookie", ck);
+    (void)req.headers.GetHeader(network::http::HeaderAtom("Cookie"), ck);
     using HV = network::http::HttpHeaderArray::HeaderVariety;
     (void)r.headers.SetHeader("Content-Type", "text/plain", false, HV::eVarietyResponse);
     (void)r.headers.SetHeader("Access-Control-Allow-Origin", "*", false, HV::eVarietyResponse);
@@ -193,7 +193,7 @@ void TestStreamsCompressionXhrAndSse() {
   server.RegisterRoute("POST", "/xhr-api", [](const network::http::HttpServerRequest& req) {
     network::http::HttpServerResponse r;
     std::string customHdr;
-    (void)req.headers.GetHeader("X-Test-Hdr", customHdr);
+    (void)req.headers.GetHeader(network::http::HeaderAtom("X-Test-Hdr"), customHdr);
     using HV = network::http::HttpHeaderArray::HeaderVariety;
     (void)r.headers.SetHeader("Content-Type", "application/json", false, HV::eVarietyResponse);
     (void)r.headers.SetHeader("X-Echo-Hdr", customHdr, false, HV::eVarietyResponse);
