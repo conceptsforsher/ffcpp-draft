@@ -31,3 +31,7 @@ add_test(NAME dom_test COMMAND dom_test)
 add_executable(js_test js_test.cpp)
 target_link_libraries(js_test PRIVATE js)
 add_test(NAME js_test COMMAND js_test)
+
+add_executable(webrender_test webrender_test.cpp)
+target_link_libraries(webrender_test PRIVATE webrender)
+add_test(NAME webrender_test COMMAND webrender_test)

@@ -74,6 +74,9 @@ struct Value {
   static Value String(std::string_view s) {
     return String(std::string(s));
   }
+  static Value String(const char* s) {
+    return String(std::string(s ? s : ""));
+  }
   static Value Object(JsObject* obj) noexcept {
     if (!obj) return Null();
     Value v;

@@ -1141,7 +1141,7 @@ void Runtime::InitBuiltins() {
       if (cb) r.call(Value::Object(cb), Value::Undefined(), {});
       return args.empty() ? Value::Undefined() : args[0];
     });
-    auto* wrapRej = rt.newNativeFunction("", [cb](Runtime& r, Value, const std::vector<Value>& args) {
+    auto* wrapRej = rt.newNativeFunction("", [cb](Runtime& r, Value, const std::vector<Value>& args) -> Value {
       if (cb) r.call(Value::Object(cb), Value::Undefined(), {});
       throw JsException{args.empty() ? Value::Undefined() : args[0]};
     });
