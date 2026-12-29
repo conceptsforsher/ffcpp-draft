@@ -6,31 +6,95 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  audit:
+    name: Аудит чистоты кода и паритета
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверка отсутствия заглушек и мусора
+        run: python3 scripts/audit_no_slop.py
+      - name: Отчёт покрытия подсистем
+        run: python3 scripts/parity_report.py
+
+  build-release:
+    name: Release (GCC + Ninja + CTest)
+    needs: audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Установка зависимостей сборки
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build
+          sudo apt-get install -y cmake ninja-build ccache libssl-dev zlib1g-dev libx11-dev libfreetype-dev
 
-      - name: Configure
-        run: >
-          cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_TESTS=ON
-          -DUSE_SANITIZERS=OFF
-          -DBUILD_FULL_BROWSER=OFF
+      - name: Кэш ccache (Release)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-release-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-release-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/**/CMakeLists.txt') }}-
+            ccache-release-${{ runner.os }}-
 
-      # NOTE: tests/style_test.cpp is pre-existing-broken (it references style
-      # members that do not exist yet) and was never built before this
-      # workflow existed.  Until it is fixed, CI builds and runs only the
-      # tests belonging to the current translation increment.
-      - name: Build network
-        run: cmake --build build --target network network_url_test -- -j 2
+      - name: Конфигурация Release
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DBUILD_TESTS=ON \
+            -DUSE_SANITIZERS=OFF
 
-      - name: Run tests
-        run: ctest --test-dir build -R network_url_test --output-on-failure
+      - name: Сборка всех целей
+        run: cmake --build build-release -- -j $(nproc)
+
+      - name: Статистика ccache
+        run: ccache -s
+
+      - name: Запуск тестов Release
+        run: ctest --test-dir build-release --output-on-failure --verbose
+
+  build-sanitizers:
+    name: Debug ASan + UBSan (Ninja + CTest)
+    needs: audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установка зависимостей сборки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build ccache libssl-dev zlib1g-dev libx11-dev libfreetype-dev
+
+      - name: Кэш ccache (ASan/UBSan)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-asan-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-asan-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/**/CMakeLists.txt') }}-
+            ccache-asan-${{ runner.os }}-
+
+      - name: Конфигурация Debug + ASan/UBSan
+        run: |
+          cmake -S . -B build-debug -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DBUILD_TESTS=ON \
+            -DUSE_SANITIZERS=ON
+
+      - name: Сборка всех целей (ASan/UBSan)
+        run: cmake --build build-debug -- -j $(nproc)
+
+      - name: Запуск тестов под ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-debug --output-on-failure --verbose
