@@ -709,8 +709,8 @@ void DomBridge::InstallWebPlatformApis() {
         return Value::Object(MakeUrlSearchParamsObject(rt, std::move(params)));
       })));
 
-  // 6. URL (new URL(url, base?))
-  defGlobal("URL", Value::Object(mRt.newNativeFunction(
+  // 6. URL (new URL(url, base?) + URL.createObjectURL / revokeObjectURL)
+  JsObject* urlCtor = mRt.newNativeFunction(
       "URL", [](Runtime& rt, Value, const std::vector<Value>& a) {
         if (a.empty()) rt.throwError("TypeError", "URL constructor requires 1 argument");
         std::string raw = a[0].toString();
@@ -770,7 +770,27 @@ void DomBridge::InstallWebPlatformApis() {
               return Value::String(state->href());
             })));
         return Value::Object(obj);
+      });
+  auto blobReg = mBlobRegistry;
+  urlCtor->defineData("createObjectURL", Value::Object(mRt.newNativeFunction(
+      "createObjectURL", [this, blobReg](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty() || !a[0].isObject() || !a[0].objVal ||
+            a[0].objVal->hostTag != "Blob" || !a[0].objVal->hostPtr) {
+          rt.throwError("TypeError", "URL.createObjectURL requires a Blob");
+        }
+        const auto* rec = static_cast<const BlobRecord*>(a[0].objVal->hostPtr);
+        std::string origin = ParseJsUrl(mWindow.document().url).origin();
+        if (origin.empty()) origin = "null";
+        std::string blobUrl = "blob:" + origin + "/" + security::crypto::RandomUuidV4();
+        (*blobReg)[blobUrl] = *rec;
+        return Value::String(blobUrl);
       })));
+  urlCtor->defineData("revokeObjectURL", Value::Object(mRt.newNativeFunction(
+      "revokeObjectURL", [blobReg](Runtime&, Value, const std::vector<Value>& a) {
+        if (!a.empty()) blobReg->erase(a[0].toString());
+        return Value::Undefined();
+      })));
+  defGlobal("URL", Value::Object(urlCtor));
 
   // 7. TextEncoder & TextDecoder
   defGlobal("TextEncoder", Value::Object(mRt.newNativeFunction(
@@ -820,42 +840,263 @@ void DomBridge::InstallWebPlatformApis() {
         return Value::Object(dec);
       })));
 
-  // 8. WebCrypto: crypto.randomUUID(), crypto.getRandomValues(), crypto.subtle.digest()
+  // 8. WebCrypto: crypto.randomUUID(), crypto.getRandomValues(), crypto.subtle.*
+  auto extractBytes = [](const Value& v) -> std::vector<uint8_t> {
+    if (v.isObject() && v.objVal) {
+      if (v.objVal->kind() == ObjectKind::TypedArray) return v.objVal->rawBytes;
+      if (v.objVal->kind() == ObjectKind::Array) {
+        std::vector<uint8_t> out;
+        out.reserve(v.objVal->elements.size());
+        for (const auto& el : v.objVal->elements) {
+          out.push_back(static_cast<uint8_t>(el.toUint32() & 0xFFu));
+        }
+        return out;
+      }
+    }
+    std::string s = v.toString();
+    return std::vector<uint8_t>(s.begin(), s.end());
+  };
+  auto parseHashAlg = [](Runtime& rt, const Value& v,
+                         security::crypto::HashAlgorithm& out) -> bool {
+    std::string nm;
+    if (v.isObject() && v.objVal) {
+      nm = ToUpperAscii(v.objVal->get("name", &rt, v.objVal).toString());
+    } else {
+      nm = ToUpperAscii(v.toString());
+    }
+    if (nm == "SHA-1") { out = security::crypto::HashAlgorithm::Sha1; return true; }
+    if (nm == "SHA-256") { out = security::crypto::HashAlgorithm::Sha256; return true; }
+    if (nm == "SHA-384") { out = security::crypto::HashAlgorithm::Sha384; return true; }
+    if (nm == "SHA-512") { out = security::crypto::HashAlgorithm::Sha512; return true; }
+    return false;
+  };
+  struct SubtleKeyData {
+    std::string algName;
+    security::crypto::HashAlgorithm hashAlg{security::crypto::HashAlgorithm::Sha256};
+    std::vector<uint8_t> rawKey;
+  };
+
   JsObject* subtleObj = mRt.newObject();
   subtleObj->defineData("digest", Value::Object(mRt.newNativeFunction(
-      "digest", [](Runtime& rt, Value, const std::vector<Value>& a) {
+      "digest", [extractBytes, parseHashAlg](Runtime& rt, Value, const std::vector<Value>& a) {
         JsObject* prom = rt.newPromise();
         if (a.size() < 2) {
           rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "subtle.digest requires 2 arguments")));
           return Value::Object(prom);
         }
-        std::string algName;
-        if (a[0].isObject() && a[0].objVal) {
-          algName = ToUpperAscii(a[0].objVal->get("name", &rt, a[0].objVal).toString());
-        } else {
-          algName = ToUpperAscii(a[0].toString());
-        }
         security::crypto::HashAlgorithm alg = security::crypto::HashAlgorithm::Sha256;
-        if (algName == "SHA-1") alg = security::crypto::HashAlgorithm::Sha1;
-        else if (algName == "SHA-256") alg = security::crypto::HashAlgorithm::Sha256;
-        else if (algName == "SHA-384") alg = security::crypto::HashAlgorithm::Sha384;
-        else if (algName == "SHA-512") alg = security::crypto::HashAlgorithm::Sha512;
-        else {
-          rt.rejectPromise(prom, Value::Object(rt.newError("NotSupportedError", "Unsupported digest algorithm: " + algName)));
+        if (!parseHashAlg(rt, a[0], alg)) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("NotSupportedError", "Unsupported digest algorithm")));
           return Value::Object(prom);
         }
-
-        std::vector<uint8_t> bytes;
-        if (a[1].isObject() && a[1].objVal && a[1].objVal->kind() == ObjectKind::TypedArray) {
-          bytes = a[1].objVal->rawBytes;
-        } else {
-          std::string s = a[1].toString();
-          bytes.assign(s.begin(), s.end());
-        }
+        auto bytes = extractBytes(a[1]);
         auto digest = security::crypto::Digest(alg, bytes.data(), bytes.size());
         auto* outTa = rt.newTypedArray(TypedArrayKind::Uint8, digest.size());
         outTa->rawBytes = std::move(digest);
         rt.resolvePromise(prom, Value::Object(outTa));
+        return Value::Object(prom);
+      })));
+
+  subtleObj->defineData("importKey", Value::Object(mRt.newNativeFunction(
+      "importKey", [extractBytes, parseHashAlg](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.size() < 3) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "subtle.importKey requires format, keyData, algorithm")));
+          return Value::Object(prom);
+        }
+        auto kd = std::make_shared<SubtleKeyData>();
+        kd->rawKey = extractBytes(a[1]);
+        if (a[2].isObject() && a[2].objVal) {
+          kd->algName = ToUpperAscii(a[2].objVal->get("name", &rt, a[2].objVal).toString());
+          Value hVal = a[2].objVal->get("hash", &rt, a[2].objVal);
+          if (!hVal.isUndefined()) parseHashAlg(rt, hVal, kd->hashAlg);
+        } else {
+          kd->algName = ToUpperAscii(a[2].toString());
+        }
+        auto* keyObj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+        keyObj->hostTag = "CryptoKey";
+        keyObj->hostPtr = kd.get();
+        keyObj->hostGetter = [kd](Runtime&, const std::string& k) -> std::optional<Value> {
+          if (k == "type") return Value::String("secret");
+          if (k == "extractable") return Value::Bool(true);
+          return std::nullopt;
+        };
+        auto* algMeta = rt.newObject();
+        algMeta->defineData("name", Value::String(kd->algName));
+        keyObj->defineData("algorithm", Value::Object(algMeta));
+        rt.resolvePromise(prom, Value::Object(keyObj));
+        return Value::Object(prom);
+      })));
+
+  subtleObj->defineData("sign", Value::Object(mRt.newNativeFunction(
+      "sign", [extractBytes](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.size() < 3 || !a[1].isObject() || !a[1].objVal ||
+            a[1].objVal->hostTag != "CryptoKey" || !a[1].objVal->hostPtr) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "subtle.sign requires valid CryptoKey")));
+          return Value::Object(prom);
+        }
+        const auto* kd = static_cast<const SubtleKeyData*>(a[1].objVal->hostPtr);
+        auto data = extractBytes(a[2]);
+        auto mac = security::crypto::HmacSign(kd->hashAlg, kd->rawKey, data.data(), data.size());
+        auto* outTa = rt.newTypedArray(TypedArrayKind::Uint8, mac.size());
+        outTa->rawBytes = std::move(mac);
+        rt.resolvePromise(prom, Value::Object(outTa));
+        return Value::Object(prom);
+      })));
+
+  subtleObj->defineData("verify", Value::Object(mRt.newNativeFunction(
+      "verify", [extractBytes](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.size() < 4 || !a[1].isObject() || !a[1].objVal ||
+            a[1].objVal->hostTag != "CryptoKey" || !a[1].objVal->hostPtr) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "subtle.verify requires valid CryptoKey")));
+          return Value::Object(prom);
+        }
+        const auto* kd = static_cast<const SubtleKeyData*>(a[1].objVal->hostPtr);
+        auto sig = extractBytes(a[2]);
+        auto data = extractBytes(a[3]);
+        std::string_view sv(reinterpret_cast<const char*>(data.data()), data.size());
+        bool valid = security::crypto::HmacVerify(kd->hashAlg, kd->rawKey, sv, sig);
+        rt.resolvePromise(prom, Value::Bool(valid));
+        return Value::Object(prom);
+      })));
+
+  subtleObj->defineData("encrypt", Value::Object(mRt.newNativeFunction(
+      "encrypt", [extractBytes](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.size() < 3 || !a[0].isObject() || !a[0].objVal ||
+            !a[1].isObject() || !a[1].objVal ||
+            a[1].objVal->hostTag != "CryptoKey" || !a[1].objVal->hostPtr) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "subtle.encrypt invalid arguments")));
+          return Value::Object(prom);
+        }
+        const auto* kd = static_cast<const SubtleKeyData*>(a[1].objVal->hostPtr);
+        std::string algName = ToUpperAscii(a[0].objVal->get("name", &rt, a[0].objVal).toString());
+        auto iv = extractBytes(a[0].objVal->get("iv", &rt, a[0].objVal));
+        auto pt = extractBytes(a[2]);
+        if (algName == "AES-GCM") {
+          std::vector<uint8_t> aad;
+          Value aadV = a[0].objVal->get("additionalData", &rt, a[0].objVal);
+          if (!aadV.isUndefined() && !aadV.isNull()) aad = extractBytes(aadV);
+          auto enc = security::crypto::AesGcmEncrypt(kd->rawKey, iv, pt, aad, 16);
+          if (!enc) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("OperationError", "AES-GCM encrypt failed")));
+            return Value::Object(prom);
+          }
+          // По W3C WebCrypto AES-GCM возвращает ciphertext || 16-byte tag
+          std::vector<uint8_t> combined = std::move(enc->ciphertext);
+          combined.insert(combined.end(), enc->tag.begin(), enc->tag.end());
+          auto* ta = rt.newTypedArray(TypedArrayKind::Uint8, combined.size());
+          ta->rawBytes = std::move(combined);
+          rt.resolvePromise(prom, Value::Object(ta));
+          return Value::Object(prom);
+        }
+        if (algName == "AES-CBC") {
+          auto enc = security::crypto::AesCbcEncrypt(kd->rawKey, iv, pt);
+          if (!enc) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("OperationError", "AES-CBC encrypt failed")));
+            return Value::Object(prom);
+          }
+          auto* ta = rt.newTypedArray(TypedArrayKind::Uint8, enc->size());
+          ta->rawBytes = std::move(*enc);
+          rt.resolvePromise(prom, Value::Object(ta));
+          return Value::Object(prom);
+        }
+        rt.rejectPromise(prom, Value::Object(rt.newError("NotSupportedError", "Unsupported cipher: " + algName)));
+        return Value::Object(prom);
+      })));
+
+  subtleObj->defineData("decrypt", Value::Object(mRt.newNativeFunction(
+      "decrypt", [extractBytes](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.size() < 3 || !a[0].isObject() || !a[0].objVal ||
+            !a[1].isObject() || !a[1].objVal ||
+            a[1].objVal->hostTag != "CryptoKey" || !a[1].objVal->hostPtr) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "subtle.decrypt invalid arguments")));
+          return Value::Object(prom);
+        }
+        const auto* kd = static_cast<const SubtleKeyData*>(a[1].objVal->hostPtr);
+        std::string algName = ToUpperAscii(a[0].objVal->get("name", &rt, a[0].objVal).toString());
+        auto iv = extractBytes(a[0].objVal->get("iv", &rt, a[0].objVal));
+        auto ctFull = extractBytes(a[2]);
+        if (algName == "AES-GCM") {
+          if (ctFull.size() < 16) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("OperationError", "AES-GCM ciphertext shorter than tag")));
+            return Value::Object(prom);
+          }
+          std::vector<uint8_t> aad;
+          Value aadV = a[0].objVal->get("additionalData", &rt, a[0].objVal);
+          if (!aadV.isUndefined() && !aadV.isNull()) aad = extractBytes(aadV);
+          std::vector<uint8_t> ct(ctFull.begin(), ctFull.end() - 16);
+          std::vector<uint8_t> tag(ctFull.end() - 16, ctFull.end());
+          auto dec = security::crypto::AesGcmDecrypt(kd->rawKey, iv, ct, tag, aad);
+          if (!dec) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("OperationError", "AES-GCM authentication failed")));
+            return Value::Object(prom);
+          }
+          auto* ta = rt.newTypedArray(TypedArrayKind::Uint8, dec->size());
+          ta->rawBytes = std::move(*dec);
+          rt.resolvePromise(prom, Value::Object(ta));
+          return Value::Object(prom);
+        }
+        if (algName == "AES-CBC") {
+          auto dec = security::crypto::AesCbcDecrypt(kd->rawKey, iv, ctFull);
+          if (!dec) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("OperationError", "AES-CBC decrypt failed")));
+            return Value::Object(prom);
+          }
+          auto* ta = rt.newTypedArray(TypedArrayKind::Uint8, dec->size());
+          ta->rawBytes = std::move(*dec);
+          rt.resolvePromise(prom, Value::Object(ta));
+          return Value::Object(prom);
+        }
+        rt.rejectPromise(prom, Value::Object(rt.newError("NotSupportedError", "Unsupported cipher: " + algName)));
+        return Value::Object(prom);
+      })));
+
+  subtleObj->defineData("deriveBits", Value::Object(mRt.newNativeFunction(
+      "deriveBits", [extractBytes, parseHashAlg](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.size() < 3 || !a[0].isObject() || !a[0].objVal ||
+            !a[1].isObject() || !a[1].objVal ||
+            a[1].objVal->hostTag != "CryptoKey" || !a[1].objVal->hostPtr) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "subtle.deriveBits invalid arguments")));
+          return Value::Object(prom);
+        }
+        const auto* kd = static_cast<const SubtleKeyData*>(a[1].objVal->hostPtr);
+        std::string algName = ToUpperAscii(a[0].objVal->get("name", &rt, a[0].objVal).toString());
+        size_t outBytes = static_cast<size_t>(std::max(1, a[2].toInt32() / 8));
+        security::crypto::HashAlgorithm hashAlg = security::crypto::HashAlgorithm::Sha256;
+        Value hVal = a[0].objVal->get("hash", &rt, a[0].objVal);
+        if (!hVal.isUndefined()) parseHashAlg(rt, hVal, hashAlg);
+        auto salt = extractBytes(a[0].objVal->get("salt", &rt, a[0].objVal));
+        if (algName == "PBKDF2") {
+          uint32_t iters = std::max(1u, a[0].objVal->get("iterations", &rt, a[0].objVal).toUint32());
+          std::string_view pwd(reinterpret_cast<const char*>(kd->rawKey.data()), kd->rawKey.size());
+          auto derived = security::crypto::DerivePbkdf2(hashAlg, pwd, salt, iters, outBytes);
+          if (!derived) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("OperationError", "PBKDF2 failed")));
+            return Value::Object(prom);
+          }
+          auto* ta = rt.newTypedArray(TypedArrayKind::Uint8, derived->size());
+          ta->rawBytes = std::move(*derived);
+          rt.resolvePromise(prom, Value::Object(ta));
+          return Value::Object(prom);
+        }
+        if (algName == "HKDF") {
+          auto info = extractBytes(a[0].objVal->get("info", &rt, a[0].objVal));
+          auto derived = security::crypto::DeriveHkdf(hashAlg, kd->rawKey, salt, info, outBytes);
+          if (!derived) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("OperationError", "HKDF failed")));
+            return Value::Object(prom);
+          }
+          auto* ta = rt.newTypedArray(TypedArrayKind::Uint8, derived->size());
+          ta->rawBytes = std::move(*derived);
+          rt.resolvePromise(prom, Value::Object(ta));
+          return Value::Object(prom);
+        }
+        rt.rejectPromise(prom, Value::Object(rt.newError("NotSupportedError", "Unsupported KDF: " + algName)));
         return Value::Object(prom);
       })));
 
@@ -952,7 +1193,25 @@ void DomBridge::InstallWebPlatformApis() {
         }
 
         FetchResponse resp;
-        if (mFetchHandler) {
+        if (auto swResp = TryServiceWorkerFetch(req)) {
+          resp = std::move(*swResp);
+        } else if (req.url.rfind("blob:", 0) == 0) {
+          auto bit = mBlobRegistry->find(req.url);
+          if (bit != mBlobRegistry->end()) {
+            resp.ok = true;
+            resp.status = 200;
+            resp.statusText = "OK";
+            resp.url = req.url;
+            resp.body.assign(reinterpret_cast<const char*>(bit->second.bytes.data()),
+                             bit->second.bytes.size());
+            if (!bit->second.type.empty()) {
+              resp.headers.emplace_back("content-type", bit->second.type);
+            }
+          } else {
+            resp.ok = false;
+            resp.error = "Blob URL not found or revoked";
+          }
+        } else if (mFetchHandler) {
           resp = mFetchHandler(req);
         } else if (req.url.rfind("data:", 0) == 0) {
           network::url::DataUrlResult parsed;
@@ -2275,6 +2534,120 @@ void DomBridge::InstallWebPlatformApis() {
 
         return Value::Object(ctxObj);
       })));
+
+  // 22. Base64 btoa / atob (WHATWG HTML §8.4)
+  defGlobal("btoa", Value::Object(mRt.newNativeFunction(
+      "btoa", [](Runtime&, Value, const std::vector<Value>& a) {
+        std::string s = a.empty() ? "" : a[0].toString();
+        return Value::String(security::crypto::Base64Encode(
+            reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+      })));
+  defGlobal("atob", Value::Object(mRt.newNativeFunction(
+      "atob", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string s = a.empty() ? "" : a[0].toString();
+        auto dec = security::crypto::Base64Decode(s);
+        if (!dec) rt.throwError("InvalidCharacterError", "Invalid Base64 string in atob");
+        return Value::String(std::string(reinterpret_cast<const char*>(dec->data()), dec->size()));
+      })));
+
+  // 23. window.matchMedia(query) (CSSOM View Module)
+  defGlobal("matchMedia", Value::Object(mRt.newNativeFunction(
+      "matchMedia", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string query = a.empty() ? "" : a[0].toString();
+        std::string low = ToLowerAscii(query);
+        int vw = mWindow.innerWidth;
+        int vh = mWindow.innerHeight;
+        bool matched = true;
+
+        auto parsePxCond = [&](const std::string& feat) -> std::optional<double> {
+          auto p = low.find(feat);
+          if (p == std::string::npos) return std::nullopt;
+          auto col = low.find(':', p + feat.size());
+          if (col == std::string::npos) return std::nullopt;
+          return std::strtod(low.c_str() + col + 1, nullptr);
+        };
+        if (auto v = parsePxCond("min-width")) matched = matched && (vw >= *v);
+        if (auto v = parsePxCond("max-width")) matched = matched && (vw <= *v);
+        if (auto v = parsePxCond("min-height")) matched = matched && (vh >= *v);
+        if (auto v = parsePxCond("max-height")) matched = matched && (vh <= *v);
+        if (low.find("orientation") != std::string::npos) {
+          if (low.find("landscape") != std::string::npos) matched = matched && (vw >= vh);
+          else if (low.find("portrait") != std::string::npos) matched = matched && (vh > vw);
+        }
+        if (low.find("prefers-color-scheme") != std::string::npos) {
+          if (low.find("dark") != std::string::npos) matched = false;
+        }
+
+        auto* mql = rt.newObject();
+        mql->defineData("media", Value::String(query));
+        mql->defineData("matches", Value::Bool(matched));
+        mql->defineData("addEventListener", Value::Object(rt.newNativeFunction(
+            "addEventListener", [](Runtime&, Value, const std::vector<Value>&) {
+              return Value::Undefined();
+            })));
+        mql->defineData("removeEventListener", Value::Object(rt.newNativeFunction(
+            "removeEventListener", [](Runtime&, Value, const std::vector<Value>&) {
+              return Value::Undefined();
+            })));
+        return Value::Object(mql);
+      })));
+
+  // 24. Blob (W3C File API)
+  defGlobal("Blob", Value::Object(mRt.newNativeFunction(
+      "Blob", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        auto rec = std::make_shared<BlobRecord>();
+        if (!a.empty()) {
+          for (const auto& part : rt.iterateToVector(a[0])) {
+            if (part.isObject() && part.objVal &&
+                part.objVal->kind() == ObjectKind::TypedArray) {
+              rec->bytes.insert(rec->bytes.end(), part.objVal->rawBytes.begin(),
+                                part.objVal->rawBytes.end());
+            } else if (part.isObject() && part.objVal &&
+                       part.objVal->hostTag == "Blob" && part.objVal->hostPtr) {
+              const auto* sub = static_cast<const BlobRecord*>(part.objVal->hostPtr);
+              rec->bytes.insert(rec->bytes.end(), sub->bytes.begin(), sub->bytes.end());
+            } else {
+              std::string s = part.toString();
+              rec->bytes.insert(rec->bytes.end(), s.begin(), s.end());
+            }
+          }
+        }
+        if (a.size() >= 2 && a[1].isObject() && a[1].objVal) {
+          Value tv = a[1].objVal->get("type", &rt, a[1].objVal);
+          if (!tv.isNullish()) rec->type = ToLowerAscii(tv.toString());
+        }
+
+        auto makeBlobObj = [](Runtime& r, std::shared_ptr<BlobRecord> br) -> JsObject* {
+          auto* obj = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+          obj->hostTag = "Blob";
+          obj->hostPtr = br.get();
+          obj->hostGetter = [br](Runtime&, const std::string& k) -> std::optional<Value> {
+            if (k == "size") return Value::Number(static_cast<double>(br->bytes.size()));
+            if (k == "type") return Value::String(br->type);
+            return std::nullopt;
+          };
+          obj->defineData("text", Value::Object(r.newNativeFunction(
+              "text", [br](Runtime& r2, Value, const std::vector<Value>&) {
+                JsObject* p = r2.newPromise();
+                std::string s(reinterpret_cast<const char*>(br->bytes.data()), br->bytes.size());
+                r2.resolvePromise(p, Value::String(std::move(s)));
+                return Value::Object(p);
+              })));
+          obj->defineData("arrayBuffer", Value::Object(r.newNativeFunction(
+              "arrayBuffer", [br](Runtime& r2, Value, const std::vector<Value>&) {
+                JsObject* p = r2.newPromise();
+                auto* ta = r2.newTypedArray(TypedArrayKind::Uint8, br->bytes.size());
+                ta->rawBytes = br->bytes;
+                r2.resolvePromise(p, Value::Object(ta));
+                return Value::Object(p);
+              })));
+          return obj;
+        };
+        return Value::Object(makeBlobObj(rt, rec));
+      })));
+
+  // Подключаем WebSocket, BroadcastChannel, Web Workers, CacheStorage и ServiceWorker
+  InstallWorkersAndRealtimeApis();
 }
 
 }  // namespace js

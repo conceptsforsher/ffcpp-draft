@@ -7,6 +7,7 @@ add_library(js STATIC
     builtins.cpp
     dom_bridge.cpp
     web_apis.cpp
+    web_workers_apis.cpp
 )
 
 target_include_directories(js

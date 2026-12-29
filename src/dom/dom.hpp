@@ -336,11 +336,31 @@ class Canvas2DContext {
   void beginPath();
   void moveTo(float x, float y);
   void lineTo(float x, float y);
+  void arc(float cx, float cy, float radius, float startAngle, float endAngle,
+           bool counterclockwise = false);
   void closePath();
   void stroke();
+  void fill();
+  void save();
+  void restore();
+  void translate(float dx, float dy);
+  void scale(float sx, float sy);
+  void resetTransform();
+  std::vector<uint8_t> getImageData(int x, int y, int w, int h) const;
+  void putImageData(const std::vector<uint8_t>& rgba, int dx, int dy, int w, int h);
   void drawPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
  private:
+  struct SavedState {
+    std::string fillStyle;
+    std::string strokeStyle;
+    float lineWidth{1.0f};
+    float globalAlpha{1.0f};
+    float tx{0.0f};
+    float ty{0.0f};
+    float sx{1.0f};
+    float sy{1.0f};
+  };
   void ParseColor(std::string_view css, uint8_t& r, uint8_t& g, uint8_t& b,
                   uint8_t& a) const;
   void DrawLine(int x0, int y0, int x1, int y1, uint8_t r, uint8_t g,
@@ -348,6 +368,11 @@ class Canvas2DContext {
 
   int mWidth;
   int mHeight;
+  float mTx{0.0f};
+  float mTy{0.0f};
+  float mSx{1.0f};
+  float mSy{1.0f};
+  std::vector<SavedState> mStateStack;
   std::vector<uint8_t> mPixels;  // RGBA8
   std::vector<std::pair<float, float>> mPath;
 };

@@ -37,6 +37,7 @@
 #include "platform/prefs/preferences.hpp"
 #include "security/cors_sri.hpp"
 #include "security/csp.hpp"
+#include "security/site_security.hpp"
 #include "style/stylist.hpp"
 #include "widget/widget.hpp"
 
@@ -305,6 +306,10 @@ class BrowserEngine {
   network::cache::HttpCacheStorage& httpCache() noexcept { return mHttpCache; }
   DownloadManager& downloads() noexcept { return mDownloads; }
   const DownloadManager& downloads() const noexcept { return mDownloads; }
+  security::HstsService& hsts() noexcept { return mHsts; }
+  const security::HstsService& hsts() const noexcept { return mHsts; }
+  security::PasswordManager& passwords() noexcept { return mPasswords; }
+  const security::PasswordManager& passwords() const noexcept { return mPasswords; }
   const std::vector<NetworkLogEntry>& networkLog() const noexcept { return mNetworkLog; }
   std::unordered_map<std::string, std::string>& preferences() noexcept { return mPrefs; }
   platform::Preferences& libpref() noexcept { return mLibPref; }
@@ -347,6 +352,8 @@ class BrowserEngine {
   network::cache::HttpCacheStorage mHttpCache;
   network::http::HttpClient mHttpClient;
   DownloadManager mDownloads;
+  security::HstsService mHsts;
+  security::PasswordManager mPasswords;
   std::vector<NetworkLogEntry> mNetworkLog;
   std::unordered_map<std::string, std::string> mPrefs;
   platform::Preferences mLibPref;

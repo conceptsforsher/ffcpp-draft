@@ -566,10 +566,16 @@ void Canvas2DContext::clearRect(float x, float y, float w, float h) {
 void Canvas2DContext::fillRect(float x, float y, float w, float h) {
   uint8_t r, g, b, a;
   ParseColor(fillStyle, r, g, b, a);
-  int x0 = std::max(0, static_cast<int>(std::floor(x)));
-  int y0 = std::max(0, static_cast<int>(std::floor(y)));
-  int x1 = std::min(mWidth, static_cast<int>(std::ceil(x + w)));
-  int y1 = std::min(mHeight, static_cast<int>(std::ceil(y + h)));
+  float tx0 = x * mSx + mTx;
+  float ty0 = y * mSy + mTy;
+  float tx1 = (x + w) * mSx + mTx;
+  float ty1 = (y + h) * mSy + mTy;
+  if (tx0 > tx1) std::swap(tx0, tx1);
+  if (ty0 > ty1) std::swap(ty0, ty1);
+  int x0 = std::max(0, static_cast<int>(std::floor(tx0)));
+  int y0 = std::max(0, static_cast<int>(std::floor(ty0)));
+  int x1 = std::min(mWidth, static_cast<int>(std::ceil(tx1)));
+  int y1 = std::min(mHeight, static_cast<int>(std::ceil(ty1)));
   for (int py = y0; py < y1; ++py) {
     for (int px = x0; px < x1; ++px) {
       drawPixel(px, py, r, g, b, a);
@@ -594,10 +600,16 @@ void Canvas2DContext::DrawLine(int x0, int y0, int x1, int y1, uint8_t r,
 void Canvas2DContext::strokeRect(float x, float y, float w, float h) {
   uint8_t r, g, b, a;
   ParseColor(strokeStyle, r, g, b, a);
-  int x0 = static_cast<int>(std::round(x));
-  int y0 = static_cast<int>(std::round(y));
-  int x1 = static_cast<int>(std::round(x + w - 1));
-  int y1 = static_cast<int>(std::round(y + h - 1));
+  float tx0 = x * mSx + mTx;
+  float ty0 = y * mSy + mTy;
+  float tx1 = (x + w) * mSx + mTx;
+  float ty1 = (y + h) * mSy + mTy;
+  if (tx0 > tx1) std::swap(tx0, tx1);
+  if (ty0 > ty1) std::swap(ty0, ty1);
+  int x0 = static_cast<int>(std::round(tx0));
+  int y0 = static_cast<int>(std::round(ty0));
+  int x1 = static_cast<int>(std::round(tx1 - 1.0f));
+  int y1 = static_cast<int>(std::round(ty1 - 1.0f));
   DrawLine(x0, y0, x1, y0, r, g, b, a);
   DrawLine(x1, y0, x1, y1, r, g, b, a);
   DrawLine(x1, y1, x0, y1, r, g, b, a);
@@ -605,8 +617,31 @@ void Canvas2DContext::strokeRect(float x, float y, float w, float h) {
 }
 
 void Canvas2DContext::beginPath() { mPath.clear(); }
-void Canvas2DContext::moveTo(float x, float y) { mPath.emplace_back(x, y); }
-void Canvas2DContext::lineTo(float x, float y) { mPath.emplace_back(x, y); }
+void Canvas2DContext::moveTo(float x, float y) {
+  mPath.emplace_back(x * mSx + mTx, y * mSy + mTy);
+}
+void Canvas2DContext::lineTo(float x, float y) {
+  mPath.emplace_back(x * mSx + mTx, y * mSy + mTy);
+}
+void Canvas2DContext::arc(float cx, float cy, float radius, float startAngle,
+                          float endAngle, bool counterclockwise) {
+  if (radius <= 0.0f) return;
+  constexpr float kTwoPi = 6.28318530717958647692f;
+  float sweep = endAngle - startAngle;
+  if (counterclockwise) {
+    if (sweep >= 0.0f) sweep -= kTwoPi;
+  } else {
+    if (sweep <= 0.0f) sweep += kTwoPi;
+  }
+  int steps = std::max(16, static_cast<int>(std::ceil(std::abs(sweep) * radius * 0.5f)));
+  steps = std::min(steps, 256);
+  for (int i = 0; i <= steps; ++i) {
+    float ang = startAngle + sweep * (static_cast<float>(i) / static_cast<float>(steps));
+    float px = cx + std::cos(ang) * radius;
+    float py = cy + std::sin(ang) * radius;
+    mPath.emplace_back(px * mSx + mTx, py * mSy + mTy);
+  }
+}
 void Canvas2DContext::closePath() {
   if (mPath.size() >= 2) mPath.push_back(mPath.front());
 }
@@ -620,6 +655,126 @@ void Canvas2DContext::stroke() {
              static_cast<int>(std::round(mPath[i].second)),
              static_cast<int>(std::round(mPath[i + 1].first)),
              static_cast<int>(std::round(mPath[i + 1].second)), r, g, b, a);
+  }
+}
+
+void Canvas2DContext::fill() {
+  if (mPath.size() < 3) return;
+  uint8_t r, g, b, a;
+  ParseColor(fillStyle, r, g, b, a);
+
+  float minY = mPath[0].second, maxY = mPath[0].second;
+  for (const auto& pt : mPath) {
+    minY = std::min(minY, pt.second);
+    maxY = std::max(maxY, pt.second);
+  }
+  int yStart = std::max(0, static_cast<int>(std::floor(minY)));
+  int yEnd = std::min(mHeight - 1, static_cast<int>(std::ceil(maxY)));
+
+  // Scanline even-odd полигональный растризатор
+  std::vector<float> nodes;
+  const size_t n = mPath.size();
+  for (int py = yStart; py <= yEnd; ++py) {
+    float scanY = static_cast<float>(py) + 0.5f;
+    nodes.clear();
+    for (size_t i = 0; i < n; ++i) {
+      const auto& p1 = mPath[i];
+      const auto& p2 = mPath[(i + 1) % n];
+      if ((p1.second <= scanY && p2.second > scanY) ||
+          (p2.second <= scanY && p1.second > scanY)) {
+        float t = (scanY - p1.second) / (p2.second - p1.second);
+        nodes.push_back(p1.first + t * (p2.first - p1.first));
+      }
+    }
+    std::sort(nodes.begin(), nodes.end());
+    for (size_t k = 0; k + 1 < nodes.size(); k += 2) {
+      int x0 = std::max(0, static_cast<int>(std::floor(nodes[k])));
+      int x1 = std::min(mWidth, static_cast<int>(std::ceil(nodes[k + 1])));
+      for (int px = x0; px < x1; ++px) {
+        drawPixel(px, py, r, g, b, a);
+      }
+    }
+  }
+}
+
+void Canvas2DContext::save() {
+  mStateStack.push_back(
+      {fillStyle, strokeStyle, lineWidth, globalAlpha, mTx, mTy, mSx, mSy});
+}
+
+void Canvas2DContext::restore() {
+  if (mStateStack.empty()) return;
+  auto st = std::move(mStateStack.back());
+  mStateStack.pop_back();
+  fillStyle = std::move(st.fillStyle);
+  strokeStyle = std::move(st.strokeStyle);
+  lineWidth = st.lineWidth;
+  globalAlpha = st.globalAlpha;
+  mTx = st.tx;
+  mTy = st.ty;
+  mSx = st.sx;
+  mSy = st.sy;
+}
+
+void Canvas2DContext::translate(float dx, float dy) {
+  mTx += dx * mSx;
+  mTy += dy * mSy;
+}
+
+void Canvas2DContext::scale(float sx, float sy) {
+  mSx *= sx;
+  mSy *= sy;
+}
+
+void Canvas2DContext::resetTransform() {
+  mTx = 0.0f;
+  mTy = 0.0f;
+  mSx = 1.0f;
+  mSy = 1.0f;
+}
+
+std::vector<uint8_t> Canvas2DContext::getImageData(int x, int y, int w, int h) const {
+  if (w <= 0 || h <= 0) return {};
+  std::vector<uint8_t> out(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 0);
+  for (int row = 0; row < h; ++row) {
+    int sy = y + row;
+    if (sy < 0 || sy >= mHeight) continue;
+    for (int col = 0; col < w; ++col) {
+      int sx = x + col;
+      if (sx < 0 || sx >= mWidth) continue;
+      size_t srcIdx = (static_cast<size_t>(sy) * static_cast<size_t>(mWidth) +
+                       static_cast<size_t>(sx)) * 4;
+      size_t dstIdx = (static_cast<size_t>(row) * static_cast<size_t>(w) +
+                       static_cast<size_t>(col)) * 4;
+      out[dstIdx] = mPixels[srcIdx];
+      out[dstIdx + 1] = mPixels[srcIdx + 1];
+      out[dstIdx + 2] = mPixels[srcIdx + 2];
+      out[dstIdx + 3] = mPixels[srcIdx + 3];
+    }
+  }
+  return out;
+}
+
+void Canvas2DContext::putImageData(const std::vector<uint8_t>& rgba, int dx,
+                                   int dy, int w, int h) {
+  if (w <= 0 || h <= 0) return;
+  size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+  if (rgba.size() < need) return;
+  for (int row = 0; row < h; ++row) {
+    int ty = dy + row;
+    if (ty < 0 || ty >= mHeight) continue;
+    for (int col = 0; col < w; ++col) {
+      int tx = dx + col;
+      if (tx < 0 || tx >= mWidth) continue;
+      size_t srcIdx = (static_cast<size_t>(row) * static_cast<size_t>(w) +
+                       static_cast<size_t>(col)) * 4;
+      size_t dstIdx = (static_cast<size_t>(ty) * static_cast<size_t>(mWidth) +
+                       static_cast<size_t>(tx)) * 4;
+      mPixels[dstIdx] = rgba[srcIdx];
+      mPixels[dstIdx + 1] = rgba[srcIdx + 1];
+      mPixels[dstIdx + 2] = rgba[srcIdx + 2];
+      mPixels[dstIdx + 3] = rgba[srcIdx + 3];
+    }
   }
 }
 

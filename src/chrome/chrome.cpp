@@ -6,9 +6,11 @@
 #include "chrome/chrome.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -491,6 +493,26 @@ void BrowserTab::loadHtml(std::string_view html, std::string_view url,
   if (mFetchHandler) {
     mDomBridge->setFetchHandler(mFetchHandler);
   }
+  mDomBridge->setLayoutRectQuery([this](const dom::Element* el) -> std::optional<std::array<float, 4>> {
+    if (!el) return std::nullopt;
+    const auto* box = mPresShell.findBoxForElement(el);
+    if (!box) {
+      updateAndRender();
+      box = mPresShell.findBoxForElement(el);
+    }
+    if (!box) return std::nullopt;
+    auto bb = box->borderBox();
+    return std::array<float, 4>{bb.x, bb.y, bb.width, bb.height};
+  });
+  mDomBridge->setPngEncoder([](int w, int h, const std::vector<uint8_t>& rgba) -> std::vector<uint8_t> {
+    size_t need = static_cast<size_t>(std::max(0, w)) * static_cast<size_t>(std::max(0, h)) * 4;
+    if (w <= 0 || h <= 0 || rgba.size() < need) {
+      return {};
+    }
+    webrender::swgl::Framebuffer fb(w, h);
+    std::memcpy(fb.data(), rgba.data(), need);
+    return webrender::swgl::EncodePng(fb);
+  });
   if (executeScripts) {
     if (!mCsp.hasPolicies()) {
       mDomBridge->executeDocumentScripts(true);
@@ -544,6 +566,25 @@ js::EvalResult BrowserTab::evalJs(std::string_view code, bool rerender) {
   if (!mJsRuntime) {
     mJsRuntime = std::make_unique<js::Runtime>();
     mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
+    if (mFetchHandler) mDomBridge->setFetchHandler(mFetchHandler);
+    mDomBridge->setLayoutRectQuery([this](const dom::Element* el) -> std::optional<std::array<float, 4>> {
+      if (!el) return std::nullopt;
+      const auto* box = mPresShell.findBoxForElement(el);
+      if (!box) {
+        updateAndRender();
+        box = mPresShell.findBoxForElement(el);
+      }
+      if (!box) return std::nullopt;
+      auto bb = box->borderBox();
+      return std::array<float, 4>{bb.x, bb.y, bb.width, bb.height};
+    });
+    mDomBridge->setPngEncoder([](int w, int h, const std::vector<uint8_t>& rgba) -> std::vector<uint8_t> {
+      size_t need = static_cast<size_t>(std::max(0, w)) * static_cast<size_t>(std::max(0, h)) * 4;
+      if (w <= 0 || h <= 0 || rgba.size() < need) return {};
+      webrender::swgl::Framebuffer fb(w, h);
+      std::memcpy(fb.data(), rgba.data(), need);
+      return webrender::swgl::EncodePng(fb);
+    });
   }
   auto res = mJsRuntime->evaluate(code);
   mJsRuntime->runAllTimers();
@@ -1334,6 +1375,12 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
       canon.IsValid()) {
     url = canon.Spec();
   }
+  // HSTS (RFC 6797): автоматический upgrade http:// -> https:// для HSTS-хостов
+  bool hstsEnabled = true;
+  (void)mLibPref.TryGetBool("security.hsts.enabled", hstsEnabled);
+  if (hstsEnabled && url.rfind("http://", 0) == 0) {
+    url = mHsts.upgradeUrlIfNeeded(url, NowEpochSec());
+  }
   if (isTrackingProtectionEnabled() && mTracking.shouldBlock(url)) {
     mNetworkLog.push_back({"GET", url, 0, 0, false, true, 0.0});
     res.ok = false;
@@ -1406,6 +1453,8 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
       cspHeaders.push_back(entry.value);
     } else if (hLow == "content-security-policy-report-only") {
       cspReportOnlyHeaders.push_back(entry.value);
+    } else if (hLow == "strict-transport-security" && isHttps) {
+      mHsts.processHeader(host, entry.value, nowSec);
     } else if (hLow == "set-cookie") {
       std::istringstream iss(entry.value);
       std::string line;
@@ -1531,7 +1580,15 @@ bool BrowserEngine::loadProfile(const std::string& profileDir) {
     mCookies.DeserializeJson(cookiesJson, NowEpochSec());
     loadedAny = true;
   }
-  // 4. Восстановление открытых вкладок (sessionstore.json)
+  // 4. Состояние HSTS (SiteSecurityServiceState.txt)
+  std::string hstsState;
+  if (platform::ReadFileToString(
+          platform::JoinPath(profileDir, "SiteSecurityServiceState.txt"),
+          hstsState)) {
+    mHsts.deserializeState(hstsState, NowEpochSec());
+    loadedAny = true;
+  }
+  // 5. Восстановление открытых вкладок (sessionstore.json)
   std::string sessionJson;
   if (platform::ReadFileToString(platform::JoinPath(profileDir, "sessionstore.json"),
                                  sessionJson) &&
@@ -1560,6 +1617,11 @@ bool BrowserEngine::saveProfile(const std::string& profileDir) const {
   }
   if (!platform::WriteFileAtomic(platform::JoinPath(profileDir, "cookies.json"),
                                  mCookies.SerializeJson(false))) {
+    ok = false;
+  }
+  if (!platform::WriteFileAtomic(
+          platform::JoinPath(profileDir, "SiteSecurityServiceState.txt"),
+          mHsts.serializeState(NowEpochSec()))) {
     ok = false;
   }
   return ok;

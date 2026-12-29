@@ -4,6 +4,7 @@ add_library(security STATIC
     webcrypto.cpp
     csp.cpp
     cors_sri.cpp
+    site_security.cpp
 )
 
 target_include_directories(security PUBLIC

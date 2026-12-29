@@ -99,3 +99,11 @@ add_test(NAME layout_reftest COMMAND layout_reftest)
 add_executable(js_es2023_conformance_test js_es2023_conformance_test.cpp)
 target_link_libraries(js_es2023_conformance_test PRIVATE js dom)
 add_test(NAME js_es2023_conformance_test COMMAND js_es2023_conformance_test)
+
+add_executable(web_platform_workers_security_test web_platform_workers_security_test.cpp)
+target_link_libraries(web_platform_workers_security_test PRIVATE chrome)
+add_test(NAME web_platform_workers_security_test COMMAND web_platform_workers_security_test)
+
+add_executable(stress_fuzz_safety_test stress_fuzz_safety_test.cpp)
+target_link_libraries(stress_fuzz_safety_test PRIVATE chrome devtools extensions wasm media storage)
+add_test(NAME stress_fuzz_safety_test COMMAND stress_fuzz_safety_test)

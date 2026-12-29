@@ -76,6 +76,13 @@ jobs:
           test -s /tmp/ci_about_version.png
           test -s /tmp/ci_profile/prefs.js
           test -s /tmp/ci_profile/sessionstore.json
+          test -s /tmp/ci_profile/places.json
+          test -s /tmp/ci_profile/cookies.json
+          test -f /tmp/ci_profile/SiteSecurityServiceState.txt
+          ./build-release/src/headless/firefox-headless \
+            --url "data:text/plain,FirefoxCppDownloadCheck" \
+            --download /tmp/ci_dl.txt
+          grep -q "FirefoxCppDownloadCheck" /tmp/ci_dl.txt
           python3 -c "d=open('/tmp/ci_about_version.png','rb').read(8); assert d[:4]==b'\x89PNG', d"
           ./build-release/src/browser/firefox-browser --headless --url about:home --screenshot /tmp/ci_home.png
           test -s /tmp/ci_home.png

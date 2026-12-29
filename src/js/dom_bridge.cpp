@@ -4,7 +4,10 @@
  */
 #include "js/dom_bridge.hpp"
 
+#include <algorithm>
 #include <cctype>
+
+#include "security/webcrypto.hpp"
 
 namespace js {
 
@@ -39,12 +42,21 @@ dom::Node* UnwrapNode(const Value& v) {
 DomBridge::DomBridge(Runtime& rt, dom::Window& window)
     : mRt(rt),
       mWindow(window),
-      mIdbFactory(std::make_shared<storage::idb::IdbFactory>()) {
+      mIdbFactory(std::make_shared<storage::idb::IdbFactory>()),
+      mBlobRegistry(std::make_shared<std::unordered_map<std::string, BlobRecord>>()),
+      mCacheStorage(std::make_shared<std::unordered_map<
+                        std::string, std::unordered_map<std::string, FetchResponse>>>()),
+      mServiceWorkers(std::make_shared<
+                      std::vector<std::shared_ptr<ServiceWorkerRegistrationState>>>()) {
   InstallWindowBindings();
 }
 
 DomBridge::~DomBridge() {
-  // Гарантированно отключаем всех MutationObserver перед уничтожением моста
+  // Гарантированно закрываем активные ресурсы (WebSocket, Workers) и MutationObserver
+  for (auto& hook : mCleanupHooks) {
+    if (hook) hook();
+  }
+  mCleanupHooks.clear();
   for (auto& obs : mOwnedObservers) {
     if (obs) {
       obs->setOnEnqueue(nullptr);
@@ -426,9 +438,84 @@ JsObject* DomBridge::wrapCanvas2D(dom::Canvas2DContext* ctx) {
         ctx->closePath();
         return Value::Undefined();
       })));
+  obj->defineData("arc", Value::Object(mRt.newNativeFunction(
+      "arc", [ctx](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 5) {
+          bool ccw = a.size() >= 6 && a[5].toBoolean();
+          ctx->arc(static_cast<float>(a[0].toNumber()),
+                   static_cast<float>(a[1].toNumber()),
+                   static_cast<float>(a[2].toNumber()),
+                   static_cast<float>(a[3].toNumber()),
+                   static_cast<float>(a[4].toNumber()), ccw);
+        }
+        return Value::Undefined();
+      })));
   obj->defineData("stroke", Value::Object(mRt.newNativeFunction(
       "stroke", [ctx](Runtime&, Value, const std::vector<Value>&) {
         ctx->stroke();
+        return Value::Undefined();
+      })));
+  obj->defineData("fill", Value::Object(mRt.newNativeFunction(
+      "fill", [ctx](Runtime&, Value, const std::vector<Value>&) {
+        ctx->fill();
+        return Value::Undefined();
+      })));
+  obj->defineData("save", Value::Object(mRt.newNativeFunction(
+      "save", [ctx](Runtime&, Value, const std::vector<Value>&) {
+        ctx->save();
+        return Value::Undefined();
+      })));
+  obj->defineData("restore", Value::Object(mRt.newNativeFunction(
+      "restore", [ctx](Runtime&, Value, const std::vector<Value>&) {
+        ctx->restore();
+        return Value::Undefined();
+      })));
+  obj->defineData("translate", Value::Object(mRt.newNativeFunction(
+      "translate", [ctx](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 2) {
+          ctx->translate(static_cast<float>(a[0].toNumber()),
+                         static_cast<float>(a[1].toNumber()));
+        }
+        return Value::Undefined();
+      })));
+  obj->defineData("scale", Value::Object(mRt.newNativeFunction(
+      "scale", [ctx](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 2) {
+          ctx->scale(static_cast<float>(a[0].toNumber()),
+                     static_cast<float>(a[1].toNumber()));
+        }
+        return Value::Undefined();
+      })));
+  obj->defineData("resetTransform", Value::Object(mRt.newNativeFunction(
+      "resetTransform", [ctx](Runtime&, Value, const std::vector<Value>&) {
+        ctx->resetTransform();
+        return Value::Undefined();
+      })));
+  obj->defineData("getImageData", Value::Object(mRt.newNativeFunction(
+      "getImageData", [ctx](Runtime& r, Value, const std::vector<Value>& a) {
+        int x = a.size() > 0 ? a[0].toInt32() : 0;
+        int y = a.size() > 1 ? a[1].toInt32() : 0;
+        int w = a.size() > 2 ? std::max(1, a[2].toInt32()) : ctx->width();
+        int h = a.size() > 3 ? std::max(1, a[3].toInt32()) : ctx->height();
+        auto bytes = ctx->getImageData(x, y, w, h);
+        auto* ta = r.newTypedArray(TypedArrayKind::Uint8Clamped, bytes.size());
+        ta->rawBytes = std::move(bytes);
+        auto* img = r.newObject();
+        img->defineData("width", Value::Number(w));
+        img->defineData("height", Value::Number(h));
+        img->defineData("data", Value::Object(ta));
+        return Value::Object(img);
+      })));
+  obj->defineData("putImageData", Value::Object(mRt.newNativeFunction(
+      "putImageData", [ctx](Runtime& r, Value, const std::vector<Value>& a) {
+        if (a.size() < 3 || !a[0].isObject() || !a[0].objVal) return Value::Undefined();
+        int w = a[0].objVal->get("width", &r, a[0].objVal).toInt32();
+        int h = a[0].objVal->get("height", &r, a[0].objVal).toInt32();
+        Value dataVal = a[0].objVal->get("data", &r, a[0].objVal);
+        if (dataVal.isObject() && dataVal.objVal &&
+            dataVal.objVal->kind() == ObjectKind::TypedArray) {
+          ctx->putImageData(dataVal.objVal->rawBytes, a[1].toInt32(), a[2].toInt32(), w, h);
+        }
         return Value::Undefined();
       })));
   return obj;
@@ -668,6 +755,34 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
       return Value::Object(wrapCanvas2D(el->getContext2D()));
     }
     return Value::Null();
+  });
+  defElFn("toDataURL", [this, el](Runtime&, Value, const std::vector<Value>&) {
+    auto* ctx = el->getContext2D();
+    if (!ctx || !mPngEncoder) return Value::String("data:,");
+    auto png = mPngEncoder(ctx->width(), ctx->height(), ctx->pixels());
+    if (png.empty()) return Value::String("data:,");
+    return Value::String("data:image/png;base64," + security::crypto::Base64Encode(png));
+  });
+  defElFn("getBoundingClientRect", [this, el](Runtime& rt, Value, const std::vector<Value>&) {
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+    if (mLayoutRectQuery) {
+      if (auto r = mLayoutRectQuery(el)) {
+        x = (*r)[0];
+        y = (*r)[1];
+        w = (*r)[2];
+        h = (*r)[3];
+      }
+    }
+    auto* rect = rt.newObject();
+    rect->defineData("x", Value::Number(x));
+    rect->defineData("y", Value::Number(y));
+    rect->defineData("left", Value::Number(x));
+    rect->defineData("top", Value::Number(y));
+    rect->defineData("width", Value::Number(w));
+    rect->defineData("height", Value::Number(h));
+    rect->defineData("right", Value::Number(x + w));
+    rect->defineData("bottom", Value::Number(y + h));
+    return Value::Object(rect);
   });
 
   mNodeCache[el] = obj;
