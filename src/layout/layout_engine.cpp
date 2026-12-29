@@ -5,6 +5,7 @@
  * для WebRender.
  */
 #include "layout/layout_engine.hpp"
+#include "layout/svg_renderer.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -460,6 +461,9 @@ std::unique_ptr<LayoutBox> PresShell::BuildFrameTree(
     box->kind = BoxKind::Canvas;
   } else if (tag == "img") {
     box->kind = BoxKind::Image;
+  } else if (tag == "svg") {
+    box->kind = BoxKind::Svg;
+    return box;
   } else if (tag == "input" || tag == "textarea" || tag == "select") {
     box->kind = BoxKind::FormControl;
   } else if (tag == "hr") {
@@ -743,6 +747,22 @@ void PresShell::LayoutBlock(LayoutBox& box, float containingW,
     float h = !s.height.is_auto
                   ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
                   : defH;
+    box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
+                      originY + box.margin.top + box.border.top + box.padding.top,
+                      w, h};
+    return;
+  }
+
+  if (box.kind == BoxKind::Svg) {
+    auto* el = static_cast<dom::Element*>(box.node);
+    float natW = 300.0f, natH = 150.0f;
+    svg::ResolveSvgIntrinsicSize(*el, natW, natH);
+    float w = !s.width.is_auto
+                  ? ResolveSpecifiedWidth(box, containingW, mViewportW, mViewportH)
+                  : natW;
+    float h = !s.height.is_auto
+                  ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
+                  : natH;
     box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
                       originY + box.margin.top + box.border.top + box.padding.top,
                       w, h};
@@ -1657,6 +1677,15 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
                 static_cast<size_t>(el->decodedImageHeight) * 4) {
       auto key = resources.addImage(el->decodedImageWidth, el->decodedImageHeight,
                                     el->decodedImageRgba);
+      dl.pushImage(box.contentBox.toWr(), key, rad, 1.0f, box.hitTag);
+    }
+  } else if (box.kind == BoxKind::Svg && box.node) {
+    auto* el = static_cast<dom::Element*>(box.node);
+    int rw = std::max(1, static_cast<int>(std::lround(box.contentBox.width)));
+    int rh = std::max(1, static_cast<int>(std::lround(box.contentBox.height)));
+    auto rast = svg::RenderSvgElement(*el, rw, rh);
+    if (rast.valid()) {
+      auto key = resources.addImage(rast.width, rast.height, rast.rgba);
       dl.pushImage(box.contentBox.toWr(), key, rad, 1.0f, box.hitTag);
     }
   } else if (box.kind == BoxKind::HorizontalRule) {

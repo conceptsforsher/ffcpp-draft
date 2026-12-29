@@ -53,6 +53,7 @@ class Runtime {
   JsObject* functionProto() const noexcept { return mFunctionProto; }
   JsObject* stringProto() const noexcept { return mStringProto; }
   JsObject* numberProto() const noexcept { return mNumberProto; }
+  JsObject* bigIntProto() const noexcept { return mBigIntProto; }
   JsObject* mapProto() const noexcept { return mMapProto; }
   JsObject* setProto() const noexcept { return mSetProto; }
   JsObject* regExpProto() const noexcept { return mRegExpProto; }
@@ -60,6 +61,11 @@ class Runtime {
   JsObject* errorProto() const noexcept { return mErrorProto; }
   JsObject* promiseProto() const noexcept { return mPromiseProto; }
   JsObject* typedArrayProto() const noexcept { return mTypedArrayProto; }
+  JsObject* generatorProto() const noexcept { return mGeneratorProto; }
+
+  // Возобновление ES6 Generator (next / return / throw).
+  enum class GenResumeKind : uint8_t { Next = 0, Return, Throw };
+  Value resumeGenerator(JsObject* gen, GenResumeKind kind, Value arg);
 
   // Фабрики GC-объектов.
   JsObject* newObject(JsObject* proto = nullptr);
@@ -134,6 +140,8 @@ class Runtime {
   void InitBuiltins();
   Value ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk, Environment* env,
                      Value thisVal);
+  bool RunFrameLoop(size_t targetDepth, JsObject* activeGen, Value& outValue);
+  JsObject* MakeVectorIterator(std::vector<Value> elems);
   void TraceAllRoots(const std::function<void(GcCell*)>& mark);
 
   Heap mHeap;
@@ -145,6 +153,7 @@ class Runtime {
   JsObject* mFunctionProto{nullptr};
   JsObject* mStringProto{nullptr};
   JsObject* mNumberProto{nullptr};
+  JsObject* mBigIntProto{nullptr};
   JsObject* mMapProto{nullptr};
   JsObject* mSetProto{nullptr};
   JsObject* mRegExpProto{nullptr};
@@ -152,6 +161,7 @@ class Runtime {
   JsObject* mErrorProto{nullptr};
   JsObject* mPromiseProto{nullptr};
   JsObject* mTypedArrayProto{nullptr};
+  JsObject* mGeneratorProto{nullptr};
 
   std::vector<Value> mStack;
   std::deque<CallFrame> mFrames;

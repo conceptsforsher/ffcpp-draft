@@ -113,6 +113,8 @@ enum class OpCode : uint8_t {
   ConstructSpread, // стек: ctor, argsArray -> obj
   Return,
   Await,
+  Yield,           // приостанавливает генератор, отдавая вершину стека
+  YieldStar,       // делегирование yield* вложенному итератору/генератору
 
   // Исключения
   PushTry,         // operand = catchIp
@@ -137,6 +139,7 @@ struct FunctionProto {
   std::string restParam;
   bool isArrow{false};
   bool isAsync{false};
+  bool isGenerator{false};
   std::shared_ptr<BytecodeChunk> chunk;
 };
 

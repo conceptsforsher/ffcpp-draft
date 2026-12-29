@@ -1768,6 +1768,97 @@ void Runtime::InitBuiltins() {
   defTypedArray("Uint32Array", TypedArrayKind::Uint32);
   defTypedArray("Float32Array", TypedArrayKind::Float32);
   defTypedArray("Float64Array", TypedArrayKind::Float64);
+  defTypedArray("BigInt64Array", TypedArrayKind::BigInt64);
+  defTypedArray("BigUint64Array", TypedArrayKind::BigUint64);
+
+  //---------------------------------------------------------------------------
+  // BigInt (ES2020: BigInt(), BigInt.asIntN, BigInt.asUintN, BigInt.prototype)
+  //---------------------------------------------------------------------------
+  defMethod(mBigIntProto, "toString", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (!self.isBigInt()) rt.throwError("TypeError", "BigInt.prototype.toString requires a BigInt");
+    int radix = a.empty() || a[0].isUndefined() ? 10 : a[0].toInt32();
+    if (radix < 2 || radix > 36) {
+      rt.throwError("RangeError", "toString() radix argument must be between 2 and 36");
+    }
+    return Value::String(self.bigIntVal->toString(radix));
+  });
+  defMethod(mBigIntProto, "valueOf", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    if (!self.isBigInt()) rt.throwError("TypeError", "BigInt.prototype.valueOf requires a BigInt");
+    return self;
+  });
+
+  JsObject* bigIntCtor = newNativeFunction(
+      "BigInt", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty()) rt.throwError("TypeError", "Cannot convert undefined to a BigInt");
+        const Value& v = a[0];
+        if (v.isBigInt()) return v;
+        if (v.isBool()) return Value::BigIntVal(BigInt(v.boolVal ? 1 : 0));
+        if (v.isNumber()) {
+          auto bi = BigInt::fromDoubleExact(v.numVal);
+          if (!bi.has_value()) {
+            rt.throwError("RangeError", "The number cannot be converted to a BigInt because it is not an integer");
+          }
+          return Value::BigIntVal(std::move(*bi));
+        }
+        if (v.isString() || v.isObject()) {
+          auto bi = BigInt::parse(v.toString(), false);
+          if (!bi.has_value()) {
+            rt.throwError("SyntaxError", "Cannot convert " + v.toString() + " to a BigInt");
+          }
+          return Value::BigIntVal(std::move(*bi));
+        }
+        rt.throwError("TypeError", "Cannot convert value to a BigInt");
+      });
+  bigIntCtor->defineData("prototype", Value::Object(mBigIntProto), false, false, false);
+  defMethod(bigIntCtor, "asUintN", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 2 || !a[1].isBigInt()) {
+      rt.throwError("TypeError", "BigInt.asUintN requires (bits, bigint)");
+    }
+    double bitsD = a[0].toNumber();
+    if (!std::isfinite(bitsD) || bitsD < 0.0 || bitsD > 65536.0) {
+      rt.throwError("RangeError", "Invalid bit width");
+    }
+    return Value::BigIntVal(BigInt::asUintN(static_cast<uint64_t>(bitsD), *a[1].bigIntVal));
+  });
+  defMethod(bigIntCtor, "asIntN", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 2 || !a[1].isBigInt()) {
+      rt.throwError("TypeError", "BigInt.asIntN requires (bits, bigint)");
+    }
+    double bitsD = a[0].toNumber();
+    if (!std::isfinite(bitsD) || bitsD < 0.0 || bitsD > 65536.0) {
+      rt.throwError("RangeError", "Invalid bit width");
+    }
+    return Value::BigIntVal(BigInt::asIntN(static_cast<uint64_t>(bitsD), *a[1].bigIntVal));
+  });
+  defGlobal("BigInt", Value::Object(bigIntCtor));
+
+  //---------------------------------------------------------------------------
+  // Generator.prototype (ES2015: next, return, throw, [Symbol.iterator])
+  //---------------------------------------------------------------------------
+  defMethod(mGeneratorProto, "next", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    return rt.resumeGenerator(self.isObject() ? self.objVal : nullptr,
+                              Runtime::GenResumeKind::Next,
+                              a.empty() ? Value::Undefined() : a[0]);
+  });
+  defMethod(mGeneratorProto, "return", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    return rt.resumeGenerator(self.isObject() ? self.objVal : nullptr,
+                              Runtime::GenResumeKind::Return,
+                              a.empty() ? Value::Undefined() : a[0]);
+  });
+  defMethod(mGeneratorProto, "throw", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    return rt.resumeGenerator(self.isObject() ? self.objVal : nullptr,
+                              Runtime::GenResumeKind::Throw,
+                              a.empty() ? Value::Undefined() : a[0]);
+  });
+  mGeneratorProto->defineData(
+      "Symbol(Symbol.iterator)",
+      Value::Object(newNativeFunction("[Symbol.iterator]",
+                                      [](Runtime&, Value self, const std::vector<Value>&) {
+                                        return self;
+                                      })),
+      true, false, true);
+  mGeneratorProto->defineData("Symbol(Symbol.toStringTag)", Value::String("Generator"),
+                              false, false, true);
 
   //---------------------------------------------------------------------------
   // Symbol (well-known Symbol.iterator / Symbol.toStringTag + Symbol.for / keyFor)

@@ -404,6 +404,21 @@ void FuzzNetworkSecurityAndStorage() {
       "var bad = new ReadableStream({ start: function(c){ c.enqueue(new Uint8Array([0x1f,0x8b,0,99,255])); c.close(); } });"
       "var ds = new DecompressionStream('gzip');"
       "bad.pipeTo(ds.writable).catch(function(){});");
+
+  // Фаззинг BigInt, ES6 Generators и SVG Path Data на крайних/повреждённых входах
+  (void)ftab.evalJs(
+      "try { BigInt('not-a-num'); } catch(e) {}"
+      "try { 2n ** 9999999n; } catch(e) {}"
+      "try { 1n << 9999999n; } catch(e) {}"
+      "try { BigInt.asIntN(Infinity, 1n); } catch(e) {}"
+      "function* fg() { yield 1; yield* [2, 3]; } [...fg()];");
+  chrome::BrowserTab svgFuzz(100, 120, 120);
+  svgFuzz.loadHtml(
+      "<svg width='80' height='80' viewBox='0 0 0 0'>"
+      "<path d='M10 10 A0 0 0 9 9 20 20 C1 2 Q3 ZZZ ??? -1e38 1e38' fill='notacolor' stroke='red' stroke-width='-5'/>"
+      "<g transform='rotate(abc) matrix(1,2) scale()'><circle cx='0' cy='0' r='-10'/></g>"
+      "</svg>",
+      "https://svg-fuzz.local/");
   EXPECT_TRUE(true);
 }
 

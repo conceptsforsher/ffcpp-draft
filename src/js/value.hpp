@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "js/bigint.hpp"
+
 namespace js {
 
 class Runtime;
@@ -34,6 +36,7 @@ enum class ValueType : uint8_t {
   Null,
   Boolean,
   Number,
+  BigInt,
   String,
   Object,
   Symbol,
@@ -43,6 +46,7 @@ struct Value {
   ValueType type{ValueType::Undefined};
   bool boolVal{false};
   double numVal{0.0};
+  std::shared_ptr<const BigInt> bigIntVal;
   std::string strVal;
   JsObject* objVal{nullptr};
   uint64_t symId{0};
@@ -63,6 +67,18 @@ struct Value {
     Value v;
     v.type = ValueType::Number;
     v.numVal = n;
+    return v;
+  }
+  static Value BigIntVal(BigInt bi) {
+    Value v;
+    v.type = ValueType::BigInt;
+    v.bigIntVal = std::make_shared<const BigInt>(std::move(bi));
+    return v;
+  }
+  static Value BigIntVal(std::shared_ptr<const BigInt> bi) {
+    Value v;
+    v.type = ValueType::BigInt;
+    v.bigIntVal = bi ? std::move(bi) : std::make_shared<const BigInt>();
     return v;
   }
   static Value String(std::string s) {
@@ -97,6 +113,7 @@ struct Value {
   bool isNullish() const noexcept { return isUndefined() || isNull(); }
   bool isBool() const noexcept { return type == ValueType::Boolean; }
   bool isNumber() const noexcept { return type == ValueType::Number; }
+  bool isBigInt() const noexcept { return type == ValueType::BigInt && bigIntVal != nullptr; }
   bool isString() const noexcept { return type == ValueType::String; }
   bool isObject() const noexcept { return type == ValueType::Object && objVal != nullptr; }
   bool isSymbol() const noexcept { return type == ValueType::Symbol; }
@@ -192,7 +209,15 @@ enum class ObjectKind : uint8_t {
   Promise,
   TypedArray,
   Proxy,
+  Generator,
   Host,
+};
+
+enum class GeneratorState : uint8_t {
+  SuspendedStart = 0,
+  SuspendedYield,
+  Executing,
+  Completed,
 };
 
 enum class PromiseState : uint8_t {
@@ -211,6 +236,8 @@ enum class TypedArrayKind : uint8_t {
   Uint32,
   Float32,
   Float64,
+  BigInt64,
+  BigUint64,
 };
 
 class JsObject : public GcCell {
@@ -257,7 +284,23 @@ class JsObject : public GcCell {
   Environment* closureEnv{nullptr};
   bool isArrow{false};
   bool isAsync{false};
+  bool isGenerator{false};
   JsObject* homeObject{nullptr};  // Для super
+
+  // Данные для ES6 Generator (ObjectKind::Generator)
+  GeneratorState genState{GeneratorState::SuspendedStart};
+  std::shared_ptr<BytecodeChunk> genChunk;
+  Environment* genEnv{nullptr};
+  Value genThisVal;
+  int32_t genIp{0};
+  std::vector<Value> genStack;
+  struct GenTryHandler {
+    int32_t catchIp{0};
+    size_t stackOffset{0};
+    Environment* env{nullptr};
+  };
+  std::vector<GenTryHandler> genTryStack;
+  JsObject* genDelegate{nullptr};  // Активный делегируемый итератор для yield*
 
   // Данные для нативной функции (ObjectKind::NativeFunction)
   NativeCallback nativeFn;

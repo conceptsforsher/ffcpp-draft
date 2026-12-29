@@ -1,6 +1,7 @@
 # Библиотека JavaScript-движка (архитектура SpiderMonkey) и WebIDL-моста к DOM
 
 add_library(js STATIC
+    bigint.cpp
     value.cpp
     frontend.cpp
     vm.cpp

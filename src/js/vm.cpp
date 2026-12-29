@@ -23,6 +23,7 @@ Runtime::Runtime() {
   mArrayProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
   mStringProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
   mNumberProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
+  mBigIntProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
   mMapProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
   mSetProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
   mRegExpProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
@@ -30,6 +31,7 @@ Runtime::Runtime() {
   mErrorProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
   mPromiseProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
   mTypedArrayProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
+  mGeneratorProto = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
 
   mGlobalObj = mHeap.allocate<JsObject>(ObjectKind::Ordinary, mObjectProto);
   mGlobalEnv = mHeap.allocate<Environment>(nullptr);
@@ -107,6 +109,8 @@ JsObject* Runtime::newTypedArray(TypedArrayKind kind, size_t length) {
       elemSz = 4;
       break;
     case TypedArrayKind::Float64:
+    case TypedArrayKind::BigInt64:
+    case TypedArrayKind::BigUint64:
       elemSz = 8;
       break;
   }
@@ -324,6 +328,9 @@ Value Runtime::getProperty(const Value& target, const std::string& key) {
   if (target.isNumber()) {
     return mNumberProto->get(key, this, nullptr);
   }
+  if (target.isBigInt()) {
+    return mBigIntProto->get(key, this, nullptr);
+  }
   return mObjectProto->get(key, this, nullptr);
 }
 
@@ -406,6 +413,7 @@ void Runtime::TraceAllRoots(const std::function<void(GcCell*)>& mark) {
   mark(mFunctionProto);
   mark(mStringProto);
   mark(mNumberProto);
+  mark(mBigIntProto);
   mark(mMapProto);
   mark(mSetProto);
   mark(mRegExpProto);
@@ -413,6 +421,7 @@ void Runtime::TraceAllRoots(const std::function<void(GcCell*)>& mark) {
   mark(mErrorProto);
   mark(mPromiseProto);
   mark(mTypedArrayProto);
+  mark(mGeneratorProto);
 
   for (auto& v : mStack) {
     if (v.isObject()) mark(v.objVal);
@@ -499,6 +508,35 @@ Value Runtime::call(const Value& callee, const Value& thisVal,
                                 : thisVal;
   if (!fn->isArrow) {
     callEnv->define("this", boundThis, true, true);
+  }
+
+  if (fn->isGenerator) {
+    auto* gen = mHeap.allocate<JsObject>(ObjectKind::Generator, mGeneratorProto);
+    gen->genState = GeneratorState::SuspendedStart;
+    gen->genChunk = fn->chunk;
+    gen->genEnv = callEnv;
+    gen->genThisVal = boundThis;
+    gen->genIp = 0;
+    // Hoisting var и вложенных function внутри генератора выполняем сразу в callEnv
+    for (const auto& vName : fn->chunk->hoistedVars) {
+      if (!callEnv->hasOwn(vName)) callEnv->define(vName, Value::Undefined(), false, true);
+    }
+    for (const auto& [fName, fnIdx] : fn->chunk->hoistedFuncs) {
+      const auto& proto = fn->chunk->functions[static_cast<size_t>(fnIdx)];
+      auto* subFn = mHeap.allocate<JsObject>(ObjectKind::Function, mFunctionProto);
+      subFn->funcName = proto.name;
+      subFn->paramNames = proto.params;
+      subFn->restParam = proto.restParam;
+      subFn->chunk = proto.chunk;
+      subFn->closureEnv = callEnv;
+      subFn->isArrow = proto.isArrow;
+      subFn->isAsync = proto.isAsync;
+      subFn->isGenerator = proto.isGenerator;
+      subFn->defineData("name", Value::String(subFn->funcName), false, false, true);
+      subFn->defineData("prototype", Value::Object(newObject(mObjectProto)), true, false, false);
+      callEnv->define(fName, Value::Object(subFn), false, true);
+    }
+    return Value::Object(gen);
   }
 
   if (fn->isAsync) {
@@ -592,6 +630,7 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
     fn->closureEnv = env;
     fn->isArrow = proto.isArrow;
     fn->isAsync = proto.isAsync;
+    fn->isGenerator = proto.isGenerator;
     fn->defineData("name", Value::String(fn->funcName), false, false, true);
     fn->defineData("prototype", Value::Object(newObject(mObjectProto)), true,
                    false, false);
@@ -605,8 +644,190 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
   frame.thisVal = std::move(thisVal);
   frame.stackBase = mStack.size();
   frame.ip = 0;
+  size_t targetDepth = mFrames.size();
   mFrames.push_back(std::move(frame));
 
+  Value outVal;
+  (void)RunFrameLoop(targetDepth, nullptr, outVal);
+  return outVal;
+}
+
+JsObject* Runtime::MakeVectorIterator(std::vector<Value> elems) {
+  auto* arr = newArray(std::move(elems));
+  auto idx = std::make_shared<size_t>(0);
+  auto* iter = newObject();
+  iter->defineData("__elems", Value::Object(arr), false, false, false);
+  iter->defineData("next", Value::Object(newNativeFunction(
+      "next", [arr, idx](Runtime& rt, Value, const std::vector<Value>&) {
+        auto* step = rt.newObject();
+        if (*idx < arr->elements.size()) {
+          step->defineData("value", arr->elements[(*idx)++]);
+          step->defineData("done", Value::Bool(false));
+        } else {
+          step->defineData("value", Value::Undefined());
+          step->defineData("done", Value::Bool(true));
+        }
+        return Value::Object(step);
+      })));
+  return iter;
+}
+
+Value Runtime::resumeGenerator(JsObject* gen, GenResumeKind kind, Value arg) {
+  if (!gen || gen->kind() != ObjectKind::Generator) {
+    throwError("TypeError", "Method called on non-Generator object");
+  }
+  auto makeStep = [&](Value val, bool done) -> Value {
+    auto* step = newObject();
+    step->defineData("value", std::move(val));
+    step->defineData("done", Value::Bool(done));
+    return Value::Object(step);
+  };
+
+  if (gen->genState == GeneratorState::Executing) {
+    throwError("TypeError", "Generator is already running");
+  }
+  if (gen->genState == GeneratorState::Completed) {
+    if (kind == GenResumeKind::Throw) throw JsException{std::move(arg)};
+    return makeStep(kind == GenResumeKind::Return ? std::move(arg) : Value::Undefined(), true);
+  }
+
+  // Обработка активного делегированного итератора (yield*)
+  if (gen->genDelegate != nullptr) {
+    JsObject* del = gen->genDelegate;
+    if (kind == GenResumeKind::Return) {
+      gen->genDelegate = nullptr;
+      Value retFn = del->get("return", this, del);
+      if (retFn.isCallable()) {
+        (void)call(retFn, Value::Object(del), {arg});
+      }
+      gen->genState = GeneratorState::Completed;
+      gen->genStack.clear();
+      gen->genTryStack.clear();
+      return makeStep(std::move(arg), true);
+    }
+    if (kind == GenResumeKind::Throw) {
+      Value throwFn = del->get("throw", this, del);
+      if (throwFn.isCallable()) {
+        Value step = call(throwFn, Value::Object(del), {arg});
+        if (step.isObject() && !step.objVal->get("done", this, step.objVal).toBoolean()) {
+          return step;
+        }
+        gen->genDelegate = nullptr;
+        Value finalVal = step.isObject() ? step.objVal->get("value", this, step.objVal)
+                                         : Value::Undefined();
+        kind = GenResumeKind::Next;
+        arg = std::move(finalVal);
+      } else {
+        gen->genDelegate = nullptr;
+        // Пробрасываем исключение в тело внешнего генератора
+      }
+    } else {
+      Value nextFn = del->get("next", this, del);
+      if (!nextFn.isCallable()) {
+        gen->genDelegate = nullptr;
+        throwError("TypeError", "Delegated iterator has no next() method");
+      }
+      try {
+        Value step = call(nextFn, Value::Object(del), {arg});
+        if (step.isObject() && !step.objVal->get("done", this, step.objVal).toBoolean()) {
+          return step;
+        }
+        gen->genDelegate = nullptr;
+        arg = step.isObject() ? step.objVal->get("value", this, step.objVal)
+                              : Value::Undefined();
+      } catch (const JsException& ex) {
+        gen->genDelegate = nullptr;
+        kind = GenResumeKind::Throw;
+        arg = ex.thrown;
+      }
+    }
+  }
+
+  if (gen->genState == GeneratorState::SuspendedStart) {
+    if (kind == GenResumeKind::Return) {
+      gen->genState = GeneratorState::Completed;
+      return makeStep(std::move(arg), true);
+    }
+    if (kind == GenResumeKind::Throw) {
+      gen->genState = GeneratorState::Completed;
+      throw JsException{std::move(arg)};
+    }
+  } else if (kind == GenResumeKind::Return) {
+    gen->genState = GeneratorState::Completed;
+    gen->genStack.clear();
+    gen->genTryStack.clear();
+    return makeStep(std::move(arg), true);
+  }
+
+  // Восстанавливаем CallFrame генератора на стеке VM
+  constexpr size_t kMaxCallDepth = 128;
+  if (mFrames.size() >= kMaxCallDepth) {
+    throwError("RangeError", "Maximum call stack size exceeded");
+  }
+
+  bool wasSuspendedYield = (gen->genState == GeneratorState::SuspendedYield);
+  gen->genState = GeneratorState::Executing;
+
+  CallFrame frame;
+  frame.chunk = gen->genChunk;
+  frame.env = gen->genEnv;
+  frame.thisVal = gen->genThisVal;
+  frame.stackBase = mStack.size();
+  frame.ip = gen->genIp;
+  for (const auto& th : gen->genTryStack) {
+    frame.tryStack.push_back({th.catchIp, frame.stackBase + th.stackOffset, th.env});
+  }
+  for (auto& sv : gen->genStack) {
+    mStack.push_back(std::move(sv));
+  }
+  gen->genStack.clear();
+  gen->genTryStack.clear();
+
+  size_t targetDepth = mFrames.size();
+  mFrames.push_back(std::move(frame));
+
+  if (wasSuspendedYield) {
+    if (kind == GenResumeKind::Throw) {
+      CallFrame& cur = mFrames.back();
+      if (!cur.tryStack.empty()) {
+        auto handler = cur.tryStack.back();
+        cur.tryStack.pop_back();
+        mStack.resize(handler.stackDepth);
+        cur.env = handler.env;
+        mStack.push_back(std::move(arg));
+        cur.ip = handler.catchIp;
+      } else {
+        mStack.resize(cur.stackBase);
+        mFrames.pop_back();
+        gen->genState = GeneratorState::Completed;
+        throw JsException{std::move(arg)};
+      }
+    } else {
+      // Переданное в next(arg) значение становится результатом выражения yield
+      mStack.push_back(std::move(arg));
+    }
+  }
+
+  pushTempRoot(gen);
+  Value outVal;
+  bool finished = false;
+  try {
+    finished = RunFrameLoop(targetDepth, gen, outVal);
+  } catch (...) {
+    popTempRoot();
+    gen->genState = GeneratorState::Completed;
+    throw;
+  }
+  popTempRoot();
+
+  if (finished) {
+    gen->genState = GeneratorState::Completed;
+    return makeStep(std::move(outVal), true);
+  }
+  return makeStep(std::move(outVal), false);
+}
+
+bool Runtime::RunFrameLoop(size_t targetDepth, JsObject* activeGen, Value& outValue) {
   auto popVal = [&]() -> Value {
     if (mStack.size() <= mFrames.back().stackBase) return Value::Undefined();
     Value v = std::move(mStack.back());
@@ -614,13 +835,36 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
     return v;
   };
 
-  while (!mFrames.empty()) {
+  auto suspendGenerator = [&](Value yielded) {
+    CallFrame& cur = mFrames.back();
+    activeGen->genIp = cur.ip;
+    activeGen->genEnv = cur.env;
+    activeGen->genThisVal = cur.thisVal;
+    activeGen->genStack.clear();
+    if (mStack.size() > cur.stackBase) {
+      activeGen->genStack.assign(
+          std::make_move_iterator(mStack.begin() + static_cast<ptrdiff_t>(cur.stackBase)),
+          std::make_move_iterator(mStack.end()));
+    }
+    activeGen->genTryStack.clear();
+    for (const auto& th : cur.tryStack) {
+      size_t off = (th.stackDepth >= cur.stackBase) ? (th.stackDepth - cur.stackBase) : 0;
+      activeGen->genTryStack.push_back({th.catchIp, off, th.env});
+    }
+    activeGen->genState = GeneratorState::SuspendedYield;
+    mStack.resize(cur.stackBase);
+    mFrames.pop_back();
+    outValue = std::move(yielded);
+  };
+
+  while (mFrames.size() > targetDepth) {
     CallFrame& f = mFrames.back();
     const auto& code = f.chunk->code;
     if (f.ip < 0 || static_cast<size_t>(f.ip) >= code.size()) {
       mStack.resize(f.stackBase);
       mFrames.pop_back();
-      return Value::Undefined();
+      outValue = Value::Undefined();
+      return true;
     }
 
     if (++mExecutedSteps > mStepLimit) {
@@ -872,6 +1116,7 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
           fn->closureEnv = f.env;
           fn->isArrow = proto.isArrow;
           fn->isAsync = proto.isAsync;
+          fn->isGenerator = proto.isGenerator;
           fn->defineData("name", Value::String(fn->funcName), false, false, true);
           if (!fn->isArrow) {
             auto* fnProtoObj = newObject(mObjectProto);
@@ -915,6 +1160,11 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
           Value a = popVal();
           if (a.isString() || b.isString()) {
             mStack.push_back(Value::String(a.toString() + b.toString()));
+          } else if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
+            }
+            mStack.push_back(Value::BigIntVal(BigInt::add(*a.bigIntVal, *b.bigIntVal)));
           } else {
             mStack.push_back(Value::Number(a.toNumber() + b.toNumber()));
           }
@@ -923,46 +1173,98 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
         case OpCode::Sub: {
           Value b = popVal();
           Value a = popVal();
-          mStack.push_back(Value::Number(a.toNumber() - b.toNumber()));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
+            }
+            mStack.push_back(Value::BigIntVal(BigInt::sub(*a.bigIntVal, *b.bigIntVal)));
+          } else {
+            mStack.push_back(Value::Number(a.toNumber() - b.toNumber()));
+          }
           break;
         }
         case OpCode::Mul: {
           Value b = popVal();
           Value a = popVal();
-          mStack.push_back(Value::Number(a.toNumber() * b.toNumber()));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
+            }
+            mStack.push_back(Value::BigIntVal(BigInt::mul(*a.bigIntVal, *b.bigIntVal)));
+          } else {
+            mStack.push_back(Value::Number(a.toNumber() * b.toNumber()));
+          }
           break;
         }
         case OpCode::Div: {
           Value b = popVal();
           Value a = popVal();
-          mStack.push_back(Value::Number(a.toNumber() / b.toNumber()));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
+            }
+            auto qr = BigInt::divMod(*a.bigIntVal, *b.bigIntVal);
+            if (!qr.has_value()) throwError("RangeError", "Division by zero");
+            mStack.push_back(Value::BigIntVal(std::move(qr->first)));
+          } else {
+            mStack.push_back(Value::Number(a.toNumber() / b.toNumber()));
+          }
           break;
         }
         case OpCode::Mod: {
           Value b = popVal();
           Value a = popVal();
-          mStack.push_back(Value::Number(std::fmod(a.toNumber(), b.toNumber())));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
+            }
+            auto qr = BigInt::divMod(*a.bigIntVal, *b.bigIntVal);
+            if (!qr.has_value()) throwError("RangeError", "Division by zero");
+            mStack.push_back(Value::BigIntVal(std::move(qr->second)));
+          } else {
+            mStack.push_back(Value::Number(std::fmod(a.toNumber(), b.toNumber())));
+          }
           break;
         }
         case OpCode::Pow: {
           Value b = popVal();
           Value a = popVal();
-          mStack.push_back(Value::Number(std::pow(a.toNumber(), b.toNumber())));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
+            }
+            auto pw = BigInt::pow(*a.bigIntVal, *b.bigIntVal);
+            if (!pw.has_value()) throwError("RangeError", "BigInt exponent must be non-negative and within range");
+            mStack.push_back(Value::BigIntVal(std::move(*pw)));
+          } else {
+            mStack.push_back(Value::Number(std::pow(a.toNumber(), b.toNumber())));
+          }
           break;
         }
         case OpCode::Neg: {
           Value a = popVal();
-          mStack.push_back(Value::Number(-a.toNumber()));
+          if (a.isBigInt()) {
+            mStack.push_back(Value::BigIntVal(a.bigIntVal->negate()));
+          } else {
+            mStack.push_back(Value::Number(-a.toNumber()));
+          }
           break;
         }
         case OpCode::Pos: {
           Value a = popVal();
+          if (a.isBigInt()) {
+            throwError("TypeError", "Cannot convert a BigInt value to a number");
+          }
           mStack.push_back(Value::Number(a.toNumber()));
           break;
         }
         case OpCode::BitNot: {
           Value a = popVal();
-          mStack.push_back(Value::Number(static_cast<double>(~a.toInt32())));
+          if (a.isBigInt()) {
+            mStack.push_back(Value::BigIntVal(a.bigIntVal->bitNot()));
+          } else {
+            mStack.push_back(Value::Number(static_cast<double>(~a.toInt32())));
+          }
           break;
         }
         case OpCode::Not: {
@@ -983,39 +1285,81 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
         case OpCode::BitAnd: {
           Value b = popVal();
           Value a = popVal();
-          mStack.push_back(Value::Number(static_cast<double>(a.toInt32() & b.toInt32())));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types");
+            }
+            mStack.push_back(Value::BigIntVal(BigInt::bitAnd(*a.bigIntVal, *b.bigIntVal)));
+          } else {
+            mStack.push_back(Value::Number(static_cast<double>(a.toInt32() & b.toInt32())));
+          }
           break;
         }
         case OpCode::BitOr: {
           Value b = popVal();
           Value a = popVal();
-          mStack.push_back(Value::Number(static_cast<double>(a.toInt32() | b.toInt32())));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types");
+            }
+            mStack.push_back(Value::BigIntVal(BigInt::bitOr(*a.bigIntVal, *b.bigIntVal)));
+          } else {
+            mStack.push_back(Value::Number(static_cast<double>(a.toInt32() | b.toInt32())));
+          }
           break;
         }
         case OpCode::BitXor: {
           Value b = popVal();
           Value a = popVal();
-          mStack.push_back(Value::Number(static_cast<double>(a.toInt32() ^ b.toInt32())));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types");
+            }
+            mStack.push_back(Value::BigIntVal(BigInt::bitXor(*a.bigIntVal, *b.bigIntVal)));
+          } else {
+            mStack.push_back(Value::Number(static_cast<double>(a.toInt32() ^ b.toInt32())));
+          }
           break;
         }
         case OpCode::Shl: {
           Value b = popVal();
           Value a = popVal();
-          uint32_t s = b.toUint32() & 31U;
-          int32_t res = static_cast<int32_t>(static_cast<uint32_t>(a.toInt32()) << s);
-          mStack.push_back(Value::Number(static_cast<double>(res)));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types");
+            }
+            auto sh = BigInt::shiftLeft(*a.bigIntVal, *b.bigIntVal);
+            if (!sh.has_value()) throwError("RangeError", "BigInt shift out of range");
+            mStack.push_back(Value::BigIntVal(std::move(*sh)));
+          } else {
+            uint32_t s = b.toUint32() & 31U;
+            int32_t res = static_cast<int32_t>(static_cast<uint32_t>(a.toInt32()) << s);
+            mStack.push_back(Value::Number(static_cast<double>(res)));
+          }
           break;
         }
         case OpCode::Shr: {
           Value b = popVal();
           Value a = popVal();
-          uint32_t s = b.toUint32() & 31U;
-          mStack.push_back(Value::Number(static_cast<double>(a.toInt32() >> s)));
+          if (a.isBigInt() || b.isBigInt()) {
+            if (!a.isBigInt() || !b.isBigInt()) {
+              throwError("TypeError", "Cannot mix BigInt and other types");
+            }
+            auto sh = BigInt::shiftRight(*a.bigIntVal, *b.bigIntVal);
+            if (!sh.has_value()) throwError("RangeError", "BigInt shift out of range");
+            mStack.push_back(Value::BigIntVal(std::move(*sh)));
+          } else {
+            uint32_t s = b.toUint32() & 31U;
+            mStack.push_back(Value::Number(static_cast<double>(a.toInt32() >> s)));
+          }
           break;
         }
         case OpCode::UShr: {
           Value b = popVal();
           Value a = popVal();
+          if (a.isBigInt() || b.isBigInt()) {
+            throwError("TypeError", "BigInts have no unsigned right shift, use >> instead");
+          }
           uint32_t s = b.toUint32() & 31U;
           mStack.push_back(Value::Number(static_cast<double>(a.toUint32() >> s)));
           break;
@@ -1056,6 +1400,28 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
                   : (ins.op == OpCode::Lte) ? (a.strVal <= b.strVal)
                   : (ins.op == OpCode::Gt)  ? (a.strVal > b.strVal)
                                             : (a.strVal >= b.strVal);
+          } else if (a.isBigInt() && b.isBigInt()) {
+            int cmp = BigInt::compare(*a.bigIntVal, *b.bigIntVal);
+            res = (ins.op == OpCode::Lt)    ? (cmp < 0)
+                  : (ins.op == OpCode::Lte) ? (cmp <= 0)
+                  : (ins.op == OpCode::Gt)  ? (cmp > 0)
+                                            : (cmp >= 0);
+          } else if (a.isBigInt() && b.isNumber()) {
+            if (!std::isnan(b.numVal)) {
+              int cmp = a.bigIntVal->compareToDouble(b.numVal);
+              res = (ins.op == OpCode::Lt)    ? (cmp < 0)
+                    : (ins.op == OpCode::Lte) ? (cmp <= 0)
+                    : (ins.op == OpCode::Gt)  ? (cmp > 0)
+                                              : (cmp >= 0);
+            }
+          } else if (a.isNumber() && b.isBigInt()) {
+            if (!std::isnan(a.numVal)) {
+              int cmp = -b.bigIntVal->compareToDouble(a.numVal);
+              res = (ins.op == OpCode::Lt)    ? (cmp < 0)
+                    : (ins.op == OpCode::Lte) ? (cmp <= 0)
+                    : (ins.op == OpCode::Gt)  ? (cmp > 0)
+                                              : (cmp >= 0);
+            }
           } else {
             double na = a.toNumber(), nb = b.toNumber();
             res = (ins.op == OpCode::Lt)    ? (na < nb)
@@ -1178,7 +1544,54 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
           Value ret = popVal();
           mStack.resize(f.stackBase);
           mFrames.pop_back();
-          return ret;
+          outValue = std::move(ret);
+          return true;
+        }
+        case OpCode::Yield: {
+          Value yielded = popVal();
+          if (!activeGen) {
+            throwError("SyntaxError", "yield used outside generator function");
+          }
+          suspendGenerator(std::move(yielded));
+          return false;
+        }
+        case OpCode::YieldStar: {
+          Value iterable = popVal();
+          if (!activeGen) {
+            throwError("SyntaxError", "yield* used outside generator function");
+          }
+          JsObject* iterObj = nullptr;
+          if (iterable.isObject() && iterable.objVal) {
+            if (iterable.objVal->kind() == ObjectKind::Generator) {
+              iterObj = iterable.objVal;
+            } else {
+              Value iterFn = iterable.objVal->get("Symbol(Symbol.iterator)", this, iterable.objVal);
+              if (iterFn.isCallable()) {
+                Value itRes = call(iterFn, iterable, {});
+                if (itRes.isObject()) iterObj = itRes.objVal;
+              }
+            }
+          }
+          if (!iterObj) {
+            iterObj = MakeVectorIterator(iterateToVector(iterable));
+          }
+          Value nextFn = iterObj->get("next", this, iterObj);
+          if (!nextFn.isCallable()) {
+            throwError("TypeError", "yield* target is not iterable");
+          }
+          Value step = call(nextFn, Value::Object(iterObj), {Value::Undefined()});
+          bool isDone = !step.isObject() ||
+                        step.objVal->get("done", this, step.objVal).toBoolean();
+          Value stepVal = step.isObject() ? step.objVal->get("value", this, step.objVal)
+                                          : Value::Undefined();
+          if (isDone) {
+            mStack.push_back(std::move(stepVal));
+          } else {
+            activeGen->genDelegate = iterObj;
+            suspendGenerator(std::move(stepVal));
+            return false;
+          }
+          break;
         }
         case OpCode::PushTry:
           f.tryStack.push_back({ins.operand, mStack.size(), f.env});
@@ -1227,7 +1640,8 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
       }
     }
   }
-  return Value::Undefined();
+  outValue = Value::Undefined();
+  return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -1457,6 +1871,8 @@ void StringifyRec(Runtime& rt, const Value& v, int indent, int depth,
       if (!std::isfinite(v.numVal)) out.append("null");
       else out.append(v.toString());
       return;
+    case ValueType::BigInt:
+      rt.throwError("TypeError", "Do not know how to serialize a BigInt");
     case ValueType::String:
       out.append(EscapeJsonString(v.strVal));
       return;

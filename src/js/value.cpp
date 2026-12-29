@@ -72,6 +72,8 @@ size_t TypedArrayElementSize(TypedArrayKind k) noexcept {
     case TypedArrayKind::Float32:
       return 4;
     case TypedArrayKind::Float64:
+    case TypedArrayKind::BigInt64:
+    case TypedArrayKind::BigUint64:
       return 8;
   }
   return 1;
@@ -101,6 +103,8 @@ bool Value::toBoolean() const noexcept {
       return boolVal;
     case ValueType::Number:
       return numVal != 0.0 && !std::isnan(numVal);
+    case ValueType::BigInt:
+      return bigIntVal && !bigIntVal->isZero();
     case ValueType::String:
       return !strVal.empty();
     case ValueType::Object:
@@ -120,6 +124,8 @@ double Value::toNumber() const {
       return boolVal ? 1.0 : 0.0;
     case ValueType::Number:
       return numVal;
+    case ValueType::BigInt:
+      return bigIntVal ? bigIntVal->toDouble() : 0.0;
     case ValueType::String: {
       std::string t = TrimWhitespace(strVal);
       if (t.empty()) return 0.0;
@@ -180,6 +186,8 @@ std::string Value::toString() const {
       return boolVal ? "true" : "false";
     case ValueType::Number:
       return NumberToString(numVal);
+    case ValueType::BigInt:
+      return bigIntVal ? bigIntVal->toString(10) : "0";
     case ValueType::String:
       return strVal;
     case ValueType::Symbol:
@@ -221,6 +229,7 @@ std::string Value::typeOf() const {
     case ValueType::Null: return "object";
     case ValueType::Boolean: return "boolean";
     case ValueType::Number: return "number";
+    case ValueType::BigInt: return "bigint";
     case ValueType::String: return "string";
     case ValueType::Symbol: return "symbol";
     case ValueType::Object:
@@ -239,6 +248,8 @@ bool Value::strictEquals(const Value& a, const Value& b) noexcept {
       return a.boolVal == b.boolVal;
     case ValueType::Number:
       return a.numVal == b.numVal;  // NaN != NaN, +0 == -0
+    case ValueType::BigInt:
+      return a.bigIntVal && b.bigIntVal && (*a.bigIntVal == *b.bigIntVal);
     case ValueType::String:
       return a.strVal == b.strVal;
     case ValueType::Object:
@@ -276,12 +287,28 @@ bool Value::abstractEquals(const Value& a, const Value& b) {
   }
   if (a.isNumber() && b.isString()) return a.numVal == b.toNumber();
   if (a.isString() && b.isNumber()) return a.toNumber() == b.numVal;
+  if (a.isBigInt() && b.isNumber()) {
+    if (!std::isfinite(b.numVal)) return false;
+    return a.bigIntVal->compareToDouble(b.numVal) == 0;
+  }
+  if (a.isNumber() && b.isBigInt()) {
+    if (!std::isfinite(a.numVal)) return false;
+    return b.bigIntVal->compareToDouble(a.numVal) == 0;
+  }
+  if (a.isBigInt() && b.isString()) {
+    auto parsed = BigInt::parse(b.strVal);
+    return parsed.has_value() && (*a.bigIntVal == *parsed);
+  }
+  if (a.isString() && b.isBigInt()) {
+    auto parsed = BigInt::parse(a.strVal);
+    return parsed.has_value() && (*parsed == *b.bigIntVal);
+  }
   if (a.isBool()) return abstractEquals(Value::Number(a.toNumber()), b);
   if (b.isBool()) return abstractEquals(a, Value::Number(b.toNumber()));
-  if (a.isObject() && (b.isString() || b.isNumber())) {
+  if (a.isObject() && (b.isString() || b.isNumber() || b.isBigInt())) {
     return abstractEquals(Value::String(a.toString()), b);
   }
-  if (b.isObject() && (a.isString() || a.isNumber())) {
+  if (b.isObject() && (a.isString() || a.isNumber() || a.isBigInt())) {
     return abstractEquals(a, Value::String(b.toString()));
   }
   return false;
@@ -462,6 +489,16 @@ Value JsObject::get(const std::string& key, Runtime* rt,
           std::memcpy(&v, p, sizeof(v));
           return Value::Number(v);
         }
+        case TypedArrayKind::BigInt64: {
+          int64_t v = 0;
+          std::memcpy(&v, p, sizeof(v));
+          return Value::BigIntVal(BigInt(v));
+        }
+        case TypedArrayKind::BigUint64: {
+          uint64_t v = 0;
+          std::memcpy(&v, p, sizeof(v));
+          return Value::BigIntVal(BigInt::fromUint64(v));
+        }
       }
     }
   } else if (mKind == ObjectKind::Map && key == "size") {
@@ -572,6 +609,18 @@ bool JsObject::set(const std::string& key, Value val, Runtime* rt,
         }
         case TypedArrayKind::Float64: {
           double v = val.toNumber();
+          std::memcpy(p, &v, sizeof(v));
+          break;
+        }
+        case TypedArrayKind::BigInt64: {
+          int64_t v = val.isBigInt() ? val.bigIntVal->toInt64Wrap()
+                                     : static_cast<int64_t>(val.toNumber());
+          std::memcpy(p, &v, sizeof(v));
+          break;
+        }
+        case TypedArrayKind::BigUint64: {
+          uint64_t v = val.isBigInt() ? val.bigIntVal->toUint64Wrap()
+                                      : static_cast<uint64_t>(val.toNumber());
           std::memcpy(p, &v, sizeof(v));
           break;
         }
@@ -742,6 +791,15 @@ void JsObject::trace(const std::function<void(GcCell*)>& mark) {
     if (r.onFulfilled) mark(r.onFulfilled);
     if (r.onRejected) mark(r.onRejected);
     if (r.childPromise) mark(r.childPromise);
+  }
+  if (genEnv) mark(genEnv);
+  if (genThisVal.isObject()) mark(genThisVal.objVal);
+  if (genDelegate) mark(genDelegate);
+  for (auto& v : genStack) {
+    if (v.isObject()) mark(v.objVal);
+  }
+  for (auto& th : genTryStack) {
+    if (th.env) mark(th.env);
   }
 }
 

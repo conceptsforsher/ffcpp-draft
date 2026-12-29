@@ -588,6 +588,7 @@ Value StructuredCloneImpl(Runtime& rt, const Value& val,
     case ValueType::Null:
     case ValueType::Boolean:
     case ValueType::Number:
+    case ValueType::BigInt:
     case ValueType::String:
       return val;
     case ValueType::Symbol:
@@ -635,6 +636,8 @@ Value StructuredCloneImpl(Runtime& rt, const Value& val,
         elemSize = 4;
         break;
       case TypedArrayKind::Float64:
+      case TypedArrayKind::BigInt64:
+      case TypedArrayKind::BigUint64:
         elemSize = 8;
         break;
       default:

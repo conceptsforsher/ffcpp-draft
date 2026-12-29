@@ -57,6 +57,7 @@ enum class TokKind : uint8_t {
   Eof = 0,
   Ident,
   Number,
+  BigInt,
   String,
   Template,  // сырое тело template literal между `...`
   RegExp,    // text = "pattern\0flags"
@@ -98,6 +99,7 @@ enum class TokKind : uint8_t {
   KwNull,
   KwAsync,
   KwAwait,
+  KwYield,
 
   // Пунктуация и операторы
   LParen,
@@ -209,6 +211,7 @@ bool CanPrecedeRegex(TokKind prev) {
   switch (prev) {
     case TokKind::Ident:
     case TokKind::Number:
+    case TokKind::BigInt:
     case TokKind::String:
     case TokKind::Template:
     case TokKind::RegExp:
@@ -247,7 +250,7 @@ std::vector<Token> TokenizeJs(std::string_view src) {
       {"instanceof", TokKind::KwInstanceof},
       {"true", TokKind::KwTrue},       {"false", TokKind::KwFalse},
       {"null", TokKind::KwNull},       {"async", TokKind::KwAsync},
-      {"await", TokKind::KwAwait},
+      {"await", TokKind::KwAwait},     {"yield", TokKind::KwYield},
   };
 
   std::vector<Token> out;
@@ -442,8 +445,9 @@ std::vector<Token> TokenizeJs(std::string_view src) {
           (src[i + 1] == 'x' || src[i + 1] == 'X' ||
            src[i + 1] == 'b' || src[i + 1] == 'B' ||
            src[i + 1] == 'o' || src[i + 1] == 'O')) {
-        int base = (src[i + 1] == 'x' || src[i + 1] == 'X') ? 16
-                   : (src[i + 1] == 'b' || src[i + 1] == 'B') ? 2 : 8;
+        char prefix = src[i + 1];
+        int base = (prefix == 'x' || prefix == 'X') ? 16
+                   : (prefix == 'b' || prefix == 'B') ? 2 : 8;
         i += 2;
         std::string digits;
         while (i < n && (std::isxdigit(static_cast<unsigned char>(src[i])) ||
@@ -451,18 +455,27 @@ std::vector<Token> TokenizeJs(std::string_view src) {
           if (src[i] != '_') digits.push_back(src[i]);
           ++i;
         }
+        if (i < n && src[i] == 'n') {
+          ++i;
+          tok.kind = TokKind::BigInt;
+          tok.text = std::string("0") + prefix + digits;
+          out.push_back(std::move(tok));
+          continue;
+        }
         tok.kind = TokKind::Number;
         tok.numVal = static_cast<double>(std::strtoull(digits.c_str(), nullptr, base));
         out.push_back(std::move(tok));
         continue;
       }
       std::string numStr;
+      bool isIntLiteral = true;
       while (i < n && (std::isdigit(static_cast<unsigned char>(src[i])) ||
                        src[i] == '_')) {
         if (src[i] != '_') numStr.push_back(src[i]);
         ++i;
       }
       if (i < n && src[i] == '.') {
+        isIntLiteral = false;
         numStr.push_back(src[i++]);
         while (i < n && (std::isdigit(static_cast<unsigned char>(src[i])) ||
                          src[i] == '_')) {
@@ -471,6 +484,7 @@ std::vector<Token> TokenizeJs(std::string_view src) {
         }
       }
       if (i < n && (src[i] == 'e' || src[i] == 'E')) {
+        isIntLiteral = false;
         numStr.push_back(src[i++]);
         if (i < n && (src[i] == '+' || src[i] == '-')) numStr.push_back(src[i++]);
         while (i < n && (std::isdigit(static_cast<unsigned char>(src[i])) ||
@@ -478,6 +492,13 @@ std::vector<Token> TokenizeJs(std::string_view src) {
           if (src[i] != '_') numStr.push_back(src[i]);
           ++i;
         }
+      }
+      if (isIntLiteral && i < n && src[i] == 'n') {
+        ++i;
+        tok.kind = TokKind::BigInt;
+        tok.text = std::move(numStr);
+        out.push_back(std::move(tok));
+        continue;
       }
       (void)start;
       tok.kind = TokKind::Number;
@@ -700,8 +721,9 @@ class Compiler {
         (at(TokKind::KwAsync) && peek().kind == TokKind::KwFunction)) {
       bool isAsync = match(TokKind::KwAsync);
       advance();  // function
+      bool isGenerator = match(TokKind::Star);
       std::string name = expect(TokKind::Ident).text;
-      int32_t fnIdx = compileFunctionProto(name, false, isAsync);
+      int32_t fnIdx = compileFunctionProto(name, false, isAsync, isGenerator);
       // Регистрируем hoisting функции в текущем чанке
       mChunk->hoistedFuncs.emplace_back(name, fnIdx);
       mChunk->emit(OpCode::CreateClosure, fnIdx, 0, ln);
@@ -851,7 +873,8 @@ class Compiler {
       return;
     }
     if (match(TokKind::LBracket)) {
-      // Значение-массив на стеке; сохраним во временную переменную
+      // Значение-итерируемый объект на стеке; приводим к массиву (поддержка генераторов, Set и др.)
+      mChunk->emit(OpCode::ToArrayIter, 0, 0, ln);
       std::string tmp = "__arr_" + std::to_string(mTempCounter++);
       mChunk->emit(OpCode::DeclareVar, mChunk->addString(tmp), 0, ln);
       int32_t idx = 0;
@@ -1291,7 +1314,7 @@ class Compiler {
 
     int32_t fnIdx = static_cast<int32_t>(mChunk->functions.size());
     mChunk->functions.push_back(
-        {"", std::move(params), std::move(restParam), true, isAsync, fnChunk});
+        {"", std::move(params), std::move(restParam), true, isAsync, false, fnChunk});
     mChunk->emit(OpCode::CreateClosure, fnIdx, 0, ln);
   }
 
@@ -1360,7 +1383,7 @@ class Compiler {
   }
 
   int32_t compileFunctionProto(const std::string& name, bool isArrow,
-                               bool isAsync) {
+                               bool isAsync, bool isGenerator = false) {
     auto fnChunk = std::make_shared<BytecodeChunk>();
     std::vector<std::string> params;
     std::string restParam;
@@ -1372,8 +1395,8 @@ class Compiler {
     sub.compileFunctionBody(false);
 
     int32_t fnIdx = static_cast<int32_t>(mChunk->functions.size());
-    mChunk->functions.push_back(
-        {name, std::move(params), std::move(restParam), isArrow, isAsync, fnChunk});
+    mChunk->functions.push_back({name, std::move(params), std::move(restParam),
+                                 isArrow, isAsync, isGenerator, fnChunk});
     return fnIdx;
   }
 
@@ -1404,18 +1427,19 @@ class Compiler {
       if (match(TokKind::Semicolon)) continue;
       bool isStatic = match(TokKind::KwStatic);
       bool isAsync = match(TokKind::KwAsync);
+      bool isGenerator = match(TokKind::Star);
       bool isGetter = false;
       bool isSetter = false;
-      if (at(TokKind::Ident) && cur().text == "get" && peek().kind != TokKind::LParen) {
+      if (!isGenerator && at(TokKind::Ident) && cur().text == "get" && peek().kind != TokKind::LParen) {
         isGetter = true;
         advance();
-      } else if (at(TokKind::Ident) && cur().text == "set" && peek().kind != TokKind::LParen) {
+      } else if (!isGenerator && at(TokKind::Ident) && cur().text == "set" && peek().kind != TokKind::LParen) {
         isSetter = true;
         advance();
       }
       std::string mName = expectPropertyName();
-      int32_t fnIdx = compileFunctionProto(mName, false, isAsync);
-      if (!isStatic && !isGetter && !isSetter && mName == "constructor") {
+      int32_t fnIdx = compileFunctionProto(mName, false, isAsync, isGenerator);
+      if (!isStatic && !isGetter && !isSetter && !isGenerator && mName == "constructor") {
         ctorIdx = fnIdx;
       } else {
         methods.push_back({mName, fnIdx, isStatic, isGetter, isSetter});
@@ -1428,7 +1452,7 @@ class Compiler {
       defaultCtor->emit(OpCode::PushUndefined, 0, 0, ln);
       defaultCtor->emit(OpCode::Return, 0, 0, ln);
       ctorIdx = static_cast<int32_t>(mChunk->functions.size());
-      mChunk->functions.push_back({name, {}, "", false, false, defaultCtor});
+      mChunk->functions.push_back({name, {}, "", false, false, false, defaultCtor});
     }
 
     mChunk->emit(OpCode::CreateClosure, ctorIdx, 0, ln);
@@ -1496,6 +1520,24 @@ class Compiler {
   }
 
   void compileAssignment() {
+    if (match(TokKind::KwYield)) {
+      uint32_t ln = mToks[mPos - 1].line;
+      if (match(TokKind::Star)) {
+        compileAssignment();
+        mChunk->emit(OpCode::YieldStar, 0, 0, ln);
+        return;
+      }
+      if (at(TokKind::Semicolon) || at(TokKind::RBrace) || at(TokKind::RParen) ||
+          at(TokKind::RBracket) || at(TokKind::Comma) || at(TokKind::Colon) ||
+          at(TokKind::Eof) || cur().precededByNewline) {
+        mChunk->emit(OpCode::PushUndefined, 0, 0, ln);
+      } else {
+        compileAssignment();
+      }
+      mChunk->emit(OpCode::Yield, 0, 0, ln);
+      return;
+    }
+
     if (isArrowLookahead()) {
       compileArrowFunction();
       return;
@@ -2095,6 +2137,16 @@ class Compiler {
       mChunk->emit(OpCode::PushConst, mChunk->addConst(Value::Number(v)), 0, ln);
       return;
     }
+    if (at(TokKind::BigInt)) {
+      std::string raw = advance().text;
+      auto parsed = BigInt::parse(raw, true);
+      if (!parsed.has_value()) {
+        throw ParseError("Invalid BigInt literal: " + raw + "n", ln);
+      }
+      mChunk->emit(OpCode::PushConst,
+                   mChunk->addConst(Value::BigIntVal(std::move(*parsed))), 0, ln);
+      return;
+    }
     if (at(TokKind::String)) {
       std::string s = advance().text;
       mChunk->emit(OpCode::PushConst, mChunk->addString(s), 0, ln);
@@ -2167,6 +2219,22 @@ class Compiler {
         if (match(TokKind::Spread)) {
           compileAssignment();
           mChunk->emit(OpCode::ObjectSpread, 0, 0, cur().line);
+        } else if (match(TokKind::Star)) {
+          // Генератор-метод в литерале объекта: *gen() {} или *[Symbol.iterator]() {}
+          if (match(TokKind::LBracket)) {
+            mChunk->emit(OpCode::Dup, 0, 0, cur().line);
+            compileAssignment();
+            expect(TokKind::RBracket);
+            int32_t fnIdx = compileFunctionProto("", false, false, true);
+            mChunk->emit(OpCode::CreateClosure, fnIdx, 0, cur().line);
+            mChunk->emit(OpCode::SetElem, 0, 0, cur().line);
+            mChunk->emit(OpCode::Pop, 0, 0, cur().line);
+          } else {
+            std::string key = expectPropertyName();
+            int32_t fnIdx = compileFunctionProto(key, false, false, true);
+            mChunk->emit(OpCode::CreateClosure, fnIdx, 0, cur().line);
+            mChunk->emit(OpCode::DefineMethod, mChunk->addString(key), 0, cur().line);
+          }
         } else if (match(TokKind::LBracket)) {
           // Вычисляемый ключ {[expr]: val}
           mChunk->emit(OpCode::Dup, 0, 0, cur().line);
@@ -2221,9 +2289,10 @@ class Compiler {
         (at(TokKind::KwAsync) && peek().kind == TokKind::KwFunction)) {
       bool isAsync = match(TokKind::KwAsync);
       advance();  // function
+      bool isGenerator = match(TokKind::Star);
       std::string name;
       if (at(TokKind::Ident)) name = advance().text;
-      int32_t fnIdx = compileFunctionProto(name, false, isAsync);
+      int32_t fnIdx = compileFunctionProto(name, false, isAsync, isGenerator);
       mChunk->emit(OpCode::CreateClosure, fnIdx, 0, ln);
       return;
     }

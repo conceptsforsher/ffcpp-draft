@@ -123,3 +123,7 @@ add_test(NAME streams_containers_extensions_test COMMAND streams_containers_exte
 add_executable(network_e2e_tls_h2_h3_test network_e2e_tls_h2_h3_test.cpp)
 target_link_libraries(network_e2e_tls_h2_h3_test PRIVATE chrome security network)
 add_test(NAME network_e2e_tls_h2_h3_test COMMAND network_e2e_tls_h2_h3_test)
+
+add_executable(js_generators_bigint_svg_test js_generators_bigint_svg_test.cpp)
+target_link_libraries(js_generators_bigint_svg_test PRIVATE chrome layout js)
+add_test(NAME js_generators_bigint_svg_test COMMAND js_generators_bigint_svg_test)
