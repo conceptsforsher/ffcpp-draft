@@ -169,6 +169,38 @@ class StereoPannerNode : public AudioNode {
                       size_t frameCount, size_t startFrame) override;
 };
 
+// Компрессор динамического диапазона (W3C Web Audio §2.26 DynamicsCompressorNode).
+class DynamicsCompressorNode : public AudioNode {
+ public:
+  explicit DynamicsCompressorNode(uint32_t sampleRate,
+                                  float thresholdDb = -24.0f,
+                                  float kneeDb = 30.0f,
+                                  float ratio = 12.0f,
+                                  float attackSec = 0.003f,
+                                  float releaseSec = 0.25f)
+      : AudioNode(sampleRate),
+        thresholdDb(thresholdDb),
+        kneeDb(kneeDb),
+        ratio(ratio),
+        attackSec(attackSec),
+        releaseSec(releaseSec) {}
+
+  float thresholdDb{-24.0f};
+  float kneeDb{30.0f};
+  float ratio{12.0f};
+  float attackSec{0.003f};
+  float releaseSec{0.25f};
+  float reductionDb() const noexcept { return mLastReductionDb; }
+
+  void processQuantum(const std::vector<std::vector<float>>& input,
+                      std::vector<std::vector<float>>& output,
+                      size_t frameCount, size_t startFrame) override;
+
+ private:
+  float mEnvDb{-100.0f};
+  float mLastReductionDb{0.0f};
+};
+
 class AnalyserNode : public AudioNode {
  public:
   explicit AnalyserNode(uint32_t sampleRate, size_t fftSize = 1024);
@@ -210,6 +242,10 @@ class OfflineAudioContext {
                                        double q = 0.70710678);
   DelayNode* createDelay(double delaySeconds, double maxDelaySeconds = 1.0);
   StereoPannerNode* createStereoPanner(float pan = 0.0f);
+  DynamicsCompressorNode* createDynamicsCompressor(
+      float thresholdDb = -24.0f, float kneeDb = 30.0f,
+      float ratio = 12.0f, float attackSec = 0.003f,
+      float releaseSec = 0.25f);
   AnalyserNode* createAnalyser(size_t fftSize = 1024);
 
   // Топологический рендеринг графа квантами по 128 сэмплов.

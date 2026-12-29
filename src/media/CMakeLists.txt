@@ -2,6 +2,7 @@
 add_library(media STATIC
     wav_codec.cpp
     web_audio.cpp
+    containers.cpp
 )
 
 target_include_directories(media PUBLIC

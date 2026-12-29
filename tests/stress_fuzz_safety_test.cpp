@@ -26,7 +26,9 @@
 #include "dom/html_parser.hpp"
 #include "extensions/extension_manager.hpp"
 #include "js/vm.hpp"
+#include "media/containers.hpp"
 #include "media/wav_codec.hpp"
+#include "security/isolation_and_webauthn.hpp"
 #include "network/cookie/cookie_service.hpp"
 #include "network/dns/dns_resolver.hpp"
 #include "network/http/chunked_decoder.hpp"
@@ -439,6 +441,20 @@ void FuzzNetworkSecurityAndStorage() {
       "try { document.body.showPopover(); } catch(e) {}"
       "try { const r = document.createRange(); r.setStart(null, -5); r.toString(); } catch(e) {}"
       "try { history.go(9999); history.go(-9999); } catch(e) {}");
+
+  // Фаззинг Wave G: MP4/Ogg/FLAC контейнеры, WAT-ассемблер и COOP/COEP/Permissions-Policy
+  for (const char* badWat : {"", "(", "(module (func (i32.const notanum)))", "(module (unknown_op))"}) {
+    (void)wasm::AssembleWat(badWat);
+  }
+  for (int i = 0; i < 30; ++i) {
+    std::string raw = rng.mutate("\x00\x00\x00\x10" "ftypisom\x00\x00\x00\x00OggS\x00\x02fLaC\x80\x00\x00\x22"s, 5);
+    std::vector<uint8_t> b(raw.begin(), raw.end());
+    (void)media::ParseMp4Container(b);
+    (void)media::ParseOggContainer(b);
+    (void)media::ParseFlacHeader(b);
+  }
+  security::PermissionsPolicy ppFuzz;
+  ppFuzz.parseHeader("camera=(self \"not-a-url\"), =(), broken(((");
   EXPECT_TRUE(true);
 }
 

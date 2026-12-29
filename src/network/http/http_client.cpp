@@ -63,6 +63,11 @@ class ScopedFd {
   }
 
   int Get() const noexcept { return mFd; }
+  int Release() noexcept {
+    int f = mFd;
+    mFd = -1;
+    return f;
+  }
   bool Valid() const noexcept { return mFd >= 0; }
   void Reset(int newFd = -1) noexcept {
     if (mFd >= 0) {
@@ -749,140 +754,214 @@ HttpClientResponse HttpClient::Send(const HttpClientRequest& request) const {
       return resp;
     }
 
-    std::string connectError;
-    ScopedFd sock(ConnectTcpWithTimeout(url.host, url.port,
-                                        mOptions.connectTimeoutMs,
-                                        connectError));
-    if (!sock.Valid()) {
-      resp.error = connectError;
-      return resp;
-    }
+    bool useProxy = mOptions.proxy.enabled() && !mOptions.proxy.shouldBypass(url.host);
+    bool useHttpForwardProxy = useProxy && mOptions.proxy.type == ProxyType::Http && !url.isHttps;
+    std::string poolKey = (url.isHttps ? "https://" : "http://") + url.host + ":" +
+                          std::to_string(url.port) + "|" +
+                          (useProxy ? mOptions.proxy.poolKey() : "direct");
 
-    std::unique_ptr<IoStream> stream;
-#ifdef FFCPP_HAS_OPENSSL
-    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> sslCtx(nullptr,
-                                                             SSL_CTX_free);
-    std::unique_ptr<SSL, decltype(&SSL_free)> ssl(nullptr, SSL_free);
-#endif
-    if (url.isHttps) {
-#ifdef FFCPP_HAS_OPENSSL
-      sslCtx.reset(SSL_CTX_new(TLS_client_method()));
-      if (!sslCtx) {
-        resp.error = "SSL_CTX_new failed";
-        return resp;
-      }
-      SSL_CTX_set_options(sslCtx.get(), SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
-      if (mOptions.verifyTls) {
-        SSL_CTX_set_verify(sslCtx.get(), SSL_VERIFY_PEER, nullptr);
-        if (SSL_CTX_set_default_verify_paths(sslCtx.get()) != 1) {
-          resp.error = "SSL_CTX_set_default_verify_paths failed";
-          return resp;
-        }
-      } else {
-        SSL_CTX_set_verify(sslCtx.get(), SSL_VERIFY_NONE, nullptr);
-      }
-      // ALPN: строго http/1.1.
-      static const unsigned char kAlpn[] = {8, 'h', 't', 't', 'p', '/', '1',
-                                            '.', '1'};
-      (void)SSL_CTX_set_alpn_protos(sslCtx.get(), kAlpn, sizeof(kAlpn));
-
-      ssl.reset(SSL_new(sslCtx.get()));
-      if (!ssl) {
-        resp.error = "SSL_new failed";
-        return resp;
-      }
-      // SNI.
-      (void)SSL_set_tlsext_host_name(ssl.get(), url.host.c_str());
-      if (mOptions.verifyTls) {
-        X509_VERIFY_PARAM* param = SSL_get0_param(ssl.get());
-        X509_VERIFY_PARAM_set1_host(param, url.host.c_str(), url.host.size());
-      }
-      // BIO_NOCLOSE чтобы не было двойного закрытия fd при SSL_free.
-      BIO* bio = BIO_new_socket(sock.Get(), BIO_NOCLOSE);
-      if (!bio) {
-        resp.error = "BIO_new_socket failed";
-        return resp;
-      }
-      SSL_set_bio(ssl.get(), bio, bio);
-      int ret = SSL_connect(ssl.get());
-      if (ret != 1) {
-        resp.error = "TLS handshake failed";
-        return resp;
-      }
-      stream = std::make_unique<TlsSocketStream>(ssl.get());
-#else
-      resp.error = "HTTPS not supported (compiled without OpenSSL)";
-      return resp;
-#endif
-    } else {
-      stream = std::make_unique<PlainSocketStream>(sock.Get());
-    }
-
-    // Формирование запроса.
-    std::string wire;
-    wire.reserve(512 + currentBody.size());
-    wire.append(currentMethod);
-    wire.push_back(' ');
-    wire.append(url.path);
-    if (!url.query.empty()) {
-      wire.push_back('?');
-      wire.append(url.query);
-    }
-    wire.append(" HTTP/1.1\r\n");
-
-    // Host (если не задан).
-    if (!currentHeaders.HasHeader(headers::Host)) {
-      wire.append("Host: ");
-      wire.append(url.hostPortHeader);
-      wire.append("\r\n");
-    }
-    // User-Agent (если не задан и не пустой).
-    if (!currentHeaders.HasHeader(headers::User_Agent) &&
-        !mOptions.userAgent.empty()) {
-      wire.append("User-Agent: ");
-      wire.append(mOptions.userAgent);
-      wire.append("\r\n");
-    }
-    // Accept-Encoding.
-    if (!currentHeaders.HasHeader(headers::Accept_Encoding)) {
-      wire.append("Accept-Encoding: gzip, deflate\r\n");
-    }
-    // Content-Length для непустого тела или методов POST/PUT/PATCH.
-    if (!currentHeaders.HasHeader(headers::Content_Length) &&
-        !currentHeaders.HasHeader(headers::Transfer_Encoding)) {
-      if (!currentBody.empty() || currentMethod == "POST" ||
-          currentMethod == "PUT" || currentMethod == "PATCH") {
-        wire.append("Content-Length: ");
-        wire.append(std::to_string(currentBody.size()));
-        wire.append("\r\n");
-      }
-    }
-    if (!currentHeaders.HasHeader(headers::Connection)) {
-      wire.append("Connection: close\r\n");
-    }
-
-    // Пользовательские заголовки.
-    std::string flatHeaders;
-    currentHeaders.Flatten(flatHeaders, false, false);
-    wire.append(flatHeaders);
-    wire.append("\r\n");
-    wire.append(currentBody);
-
-    std::string ioError;
-    if (!stream->WriteAll(wire, mOptions.ioTimeoutMs, ioError)) {
-      resp.error = ioError;
-      return resp;
-    }
-
+    bool reusedFromPool = false;
     HttpResponseHead head;
     HttpHeaderArray respHeaders;
     HttpHeaderArray respTrailers;
     std::string rawBody;
     bool wasChunked = false;
-    if (!ReadHttpResponse(*stream, mOptions.ioTimeoutMs, url, currentMethod,
-                          mOptions.maxBodySize, head, respHeaders, rawBody,
-                          respTrailers, wasChunked, ioError)) {
-      resp.error = ioError;
+    ScopedFd sock;
+
+    // До 2 попыток: если переиспользованное из пула Keep-Alive соединение устарело,
+    // автоматически переподключаемся (как nsHttpTransaction::RestartInProgress).
+    bool ioSuccess = false;
+    std::string lastError;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      reusedFromPool = false;
+      sock.Reset();
+      if (attempt == 0 && mOptions.enableKeepAlive && !url.isHttps && mPool) {
+        int pooledFd = mPool->acquire(poolKey);
+        if (pooledFd >= 0) {
+          sock.Reset(pooledFd);
+          reusedFromPool = true;
+        }
+      }
+
+      if (!sock.Valid()) {
+        std::string connectError;
+        if (useProxy) {
+          sock.Reset(ConnectTcpWithTimeout(mOptions.proxy.host, mOptions.proxy.port,
+                                           mOptions.connectTimeoutMs, connectError));
+          if (!sock.Valid()) {
+            lastError = "proxy connect: " + connectError;
+            break;
+          }
+          if (mOptions.proxy.type == ProxyType::Socks5) {
+            if (!PerformSocks5Handshake(sock.Get(), url.host, url.port,
+                                        mOptions.proxy, mOptions.connectTimeoutMs,
+                                        connectError)) {
+              lastError = connectError;
+              break;
+            }
+          } else if (mOptions.proxy.type == ProxyType::Http && url.isHttps) {
+            if (!PerformHttpConnectTunnel(sock.Get(), url.host, url.port,
+                                          mOptions.proxy, mOptions.connectTimeoutMs,
+                                          connectError)) {
+              lastError = connectError;
+              break;
+            }
+          }
+        } else {
+          sock.Reset(ConnectTcpWithTimeout(url.host, url.port,
+                                           mOptions.connectTimeoutMs,
+                                           connectError));
+          if (!sock.Valid()) {
+            lastError = connectError;
+            break;
+          }
+        }
+      }
+
+      std::unique_ptr<IoStream> stream;
+#ifdef FFCPP_HAS_OPENSSL
+      std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> sslCtx(nullptr,
+                                                               SSL_CTX_free);
+      std::unique_ptr<SSL, decltype(&SSL_free)> ssl(nullptr, SSL_free);
+#endif
+      if (url.isHttps) {
+#ifdef FFCPP_HAS_OPENSSL
+        sslCtx.reset(SSL_CTX_new(TLS_client_method()));
+        if (!sslCtx) {
+          lastError = "SSL_CTX_new failed";
+          break;
+        }
+        SSL_CTX_set_options(sslCtx.get(), SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
+        if (mOptions.verifyTls) {
+          SSL_CTX_set_verify(sslCtx.get(), SSL_VERIFY_PEER, nullptr);
+          if (SSL_CTX_set_default_verify_paths(sslCtx.get()) != 1) {
+            lastError = "SSL_CTX_set_default_verify_paths failed";
+            break;
+          }
+        } else {
+          SSL_CTX_set_verify(sslCtx.get(), SSL_VERIFY_NONE, nullptr);
+        }
+        static const unsigned char kAlpn[] = {8, 'h', 't', 't', 'p', '/', '1',
+                                              '.', '1'};
+        (void)SSL_CTX_set_alpn_protos(sslCtx.get(), kAlpn, sizeof(kAlpn));
+
+        ssl.reset(SSL_new(sslCtx.get()));
+        if (!ssl) {
+          lastError = "SSL_new failed";
+          break;
+        }
+        (void)SSL_set_tlsext_host_name(ssl.get(), url.host.c_str());
+        if (mOptions.verifyTls) {
+          X509_VERIFY_PARAM* param = SSL_get0_param(ssl.get());
+          X509_VERIFY_PARAM_set1_host(param, url.host.c_str(), url.host.size());
+        }
+        BIO* bio = BIO_new_socket(sock.Get(), BIO_NOCLOSE);
+        if (!bio) {
+          lastError = "BIO_new_socket failed";
+          break;
+        }
+        SSL_set_bio(ssl.get(), bio, bio);
+        int ret = SSL_connect(ssl.get());
+        if (ret != 1) {
+          lastError = "TLS handshake failed";
+          break;
+        }
+        stream = std::make_unique<TlsSocketStream>(ssl.get());
+#else
+        lastError = "HTTPS not supported (compiled without OpenSSL)";
+        break;
+#endif
+      } else {
+        stream = std::make_unique<PlainSocketStream>(sock.Get());
+      }
+
+      // Формирование запроса (absolute-form для HTTP forward proxy).
+      std::string wire;
+      wire.reserve(512 + currentBody.size());
+      wire.append(currentMethod);
+      wire.push_back(' ');
+      if (useHttpForwardProxy) {
+        wire.append(currentUrl);
+      } else {
+        wire.append(url.path);
+        if (!url.query.empty()) {
+          wire.push_back('?');
+          wire.append(url.query);
+        }
+      }
+      wire.append(" HTTP/1.1\r\n");
+
+      if (!currentHeaders.HasHeader(headers::Host)) {
+        wire.append("Host: ");
+        wire.append(url.hostPortHeader);
+        wire.append("\r\n");
+      }
+      if (!currentHeaders.HasHeader(headers::User_Agent) &&
+          !mOptions.userAgent.empty()) {
+        wire.append("User-Agent: ");
+        wire.append(mOptions.userAgent);
+        wire.append("\r\n");
+      }
+      if (!currentHeaders.HasHeader(headers::Accept_Encoding)) {
+        wire.append("Accept-Encoding: gzip, deflate\r\n");
+      }
+      if (!currentHeaders.HasHeader(headers::Content_Length) &&
+          !currentHeaders.HasHeader(headers::Transfer_Encoding)) {
+        if (!currentBody.empty() || currentMethod == "POST" ||
+            currentMethod == "PUT" || currentMethod == "PATCH") {
+          wire.append("Content-Length: ");
+          wire.append(std::to_string(currentBody.size()));
+          wire.append("\r\n");
+        }
+      }
+      bool wantKeepAlive = mOptions.enableKeepAlive && !url.isHttps;
+      if (!currentHeaders.HasHeader(headers::Connection)) {
+        wire.append(wantKeepAlive ? "Connection: keep-alive\r\n"
+                                  : "Connection: close\r\n");
+      }
+
+      std::string flatHeaders;
+      currentHeaders.Flatten(flatHeaders, false, false);
+      wire.append(flatHeaders);
+      wire.append("\r\n");
+      wire.append(currentBody);
+
+      std::string ioError;
+      if (!stream->WriteAll(wire, mOptions.ioTimeoutMs, ioError)) {
+        lastError = ioError;
+        if (reusedFromPool) continue;
+        break;
+      }
+
+      head = HttpResponseHead{};
+      respHeaders.Clear();
+      respTrailers.Clear();
+      rawBody.clear();
+      wasChunked = false;
+      if (!ReadHttpResponse(*stream, mOptions.ioTimeoutMs, url, currentMethod,
+                            mOptions.maxBodySize, head, respHeaders, rawBody,
+                            respTrailers, wasChunked, ioError)) {
+        lastError = ioError;
+        if (reusedFromPool) continue;
+        break;
+      }
+
+      ioSuccess = true;
+      // Возвращаем чистое HTTP/1.1 соединение обратно в пул, если сервер не просил close
+      bool serverClosed = respHeaders.HasHeaderValue(headers::Connection, "close") ||
+                          head.Version() == HttpVersion::V1_0 ||
+                          head.Version() == HttpVersion::V0_9;
+      bool framed = wasChunked || respHeaders.HasHeader(headers::Content_Length) ||
+                    head.Status() == 204 || head.Status() == 304 ||
+                    currentMethod == "HEAD";
+      if (wantKeepAlive && !serverClosed && framed && mPool && sock.Valid()) {
+        mPool->release(poolKey, sock.Release());
+      }
+      break;
+    }
+
+    if (!ioSuccess) {
+      resp.error = lastError;
       return resp;
     }
 
@@ -1105,6 +1184,7 @@ void LocalHttpServer::AcceptLoop() {
         break;
       }
       (void)::fcntl(clientFd, F_SETFD, FD_CLOEXEC);
+      mAcceptedConnections.fetch_add(1, std::memory_order_acq_rel);
       std::lock_guard<std::mutex> lock(mWorkersMutex);
       mWorkers.emplace_back(&LocalHttpServer::HandleConnection, this, clientFd);
     }
@@ -1269,77 +1349,83 @@ HttpServerResponse LocalHttpServer::Dispatch(
 
 void LocalHttpServer::HandleConnection(int clientFd) {
   ScopedFd sock(clientFd);
-  HttpServerRequest req;
-  if (!ReadRequest(sock.Get(), mRunning, req)) {
-    return;
-  }
-  HttpServerResponse resp = Dispatch(req);
+  while (mRunning.load(std::memory_order_acquire)) {
+    HttpServerRequest req;
+    if (!ReadRequest(sock.Get(), mRunning, req)) {
+      return;
+    }
+    HttpServerResponse resp = Dispatch(req);
 
-  std::string wire;
-  wire.append("HTTP/1.1 ");
-  wire.append(std::to_string(resp.statusCode));
-  wire.push_back(' ');
-  wire.append(resp.statusText);
-  wire.append("\r\n");
+    std::string wire;
+    wire.append("HTTP/1.1 ");
+    wire.append(std::to_string(resp.statusCode));
+    wire.push_back(' ');
+    wire.append(resp.statusText);
+    wire.append("\r\n");
 
-  bool hasBody = (req.method != "HEAD") && (resp.statusCode != 204) &&
-                 (resp.statusCode != 304);
-  if (hasBody) {
-    if (resp.chunked) {
-      (void)resp.headers.SetHeader(
-          headers::Transfer_Encoding, "chunked", false,
-          HttpHeaderArray::HeaderVariety::eVarietyResponse);
+    bool hasBody = (req.method != "HEAD") && (resp.statusCode != 204) &&
+                   (resp.statusCode != 304);
+    if (hasBody) {
+      if (resp.chunked) {
+        (void)resp.headers.SetHeader(
+            headers::Transfer_Encoding, "chunked", false,
+            HttpHeaderArray::HeaderVariety::eVarietyResponse);
+      } else if (!resp.headers.HasHeader(headers::Content_Length)) {
+        (void)resp.headers.SetHeader(
+            headers::Content_Length, std::to_string(resp.body.size()), false,
+            HttpHeaderArray::HeaderVariety::eVarietyResponse);
+      }
     } else if (!resp.headers.HasHeader(headers::Content_Length)) {
       (void)resp.headers.SetHeader(
-          headers::Content_Length, std::to_string(resp.body.size()), false,
+          headers::Content_Length, "0", false,
           HttpHeaderArray::HeaderVariety::eVarietyResponse);
     }
-  } else if (!resp.headers.HasHeader(headers::Content_Length)) {
-    (void)resp.headers.SetHeader(
-        headers::Content_Length, "0", false,
-        HttpHeaderArray::HeaderVariety::eVarietyResponse);
-  }
 
-  if (resp.closeConnection && !resp.headers.HasHeader(headers::Connection)) {
-    (void)resp.headers.SetHeader(
-        headers::Connection, "close", false,
-        HttpHeaderArray::HeaderVariety::eVarietyResponse);
-  }
+    bool clientClose = req.headers.HasHeaderValue(headers::Connection, "close");
+    bool doClose = resp.closeConnection || clientClose;
+    if (!resp.headers.HasHeader(headers::Connection)) {
+      (void)resp.headers.SetHeader(
+          headers::Connection, doClose ? "close" : "keep-alive", false,
+          HttpHeaderArray::HeaderVariety::eVarietyResponse);
+    }
 
-  std::string flat;
-  resp.headers.Flatten(flat, false, false);
-  wire.append(flat);
-  wire.append("\r\n");
+    std::string flat;
+    resp.headers.Flatten(flat, false, false);
+    wire.append(flat);
+    wire.append("\r\n");
 
-  if (hasBody) {
-    if (resp.chunked) {
-      size_t offset = 0;
-      if (!resp.chunkSizes.empty()) {
-        for (size_t sz : resp.chunkSizes) {
-          if (offset >= resp.body.size()) break;
-          size_t n = std::min(sz, resp.body.size() - offset);
-          if (n == 0) continue;
-          wire.append(std::to_string(n));
-          wire.append("\r\n");
-          wire.append(resp.body.substr(offset, n));
-          wire.append("\r\n");
-          offset += n;
+    if (hasBody) {
+      if (resp.chunked) {
+        size_t offset = 0;
+        if (!resp.chunkSizes.empty()) {
+          for (size_t sz : resp.chunkSizes) {
+            if (offset >= resp.body.size()) break;
+            size_t n = std::min(sz, resp.body.size() - offset);
+            if (n == 0) continue;
+            wire.append(std::to_string(n));
+            wire.append("\r\n");
+            wire.append(resp.body.substr(offset, n));
+            wire.append("\r\n");
+            offset += n;
+          }
         }
+        if (offset < resp.body.size()) {
+          std::string_view rem = std::string_view(resp.body).substr(offset);
+          wire.append(std::to_string(rem.size()));
+          wire.append("\r\n");
+          wire.append(rem);
+          wire.append("\r\n");
+        }
+        wire.append("0\r\n\r\n");
+      } else {
+        wire.append(resp.body);
       }
-      if (offset < resp.body.size()) {
-        std::string_view rem = std::string_view(resp.body).substr(offset);
-        wire.append(std::to_string(rem.size()));
-        wire.append("\r\n");
-        wire.append(rem);
-        wire.append("\r\n");
-      }
-      wire.append("0\r\n\r\n");
-    } else {
-      wire.append(resp.body);
+    }
+
+    if (!WriteAll(sock.Get(), wire) || doClose) {
+      return;
     }
   }
-
-  (void)WriteAll(sock.Get(), wire);
 }
 
 }  // namespace network::http

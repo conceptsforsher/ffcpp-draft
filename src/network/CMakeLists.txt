@@ -12,6 +12,7 @@ add_library(network STATIC
     http/chunked_decoder.cpp
     http/hpack.cpp
     http/http2.cpp
+    http/proxy_and_pool.cpp
     http/http_client.cpp
     websocket/websocket.cpp
     cookie/cookie_service.cpp

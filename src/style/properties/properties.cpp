@@ -286,6 +286,11 @@ values::specified::LengthPercentage ParseLengthPercentage(
   if (l == "auto") return values::specified::LengthPercentage::auto_();
   if (l.rfind("calc(", 0) == 0 || l.rfind("min(", 0) == 0 ||
       l.rfind("max(", 0) == 0 || l.rfind("clamp(", 0) == 0) {
+    // Если выражение содержит проценты, откладываем вычисление до layout (против containing_px)
+    if (l.find('%') != std::string::npos) {
+      return values::specified::LengthPercentage::calc(l, font_size,
+                                                       root_font_size, vw, vh);
+    }
     auto res = values::generics::calc::evaluate_calc_px(l, 0.0f, font_size,
                                                         root_font_size, vw, vh);
     if (res) return values::specified::LengthPercentage::px(*res);
@@ -1580,3 +1585,15 @@ void apply_property_to_computed(
 }
 
 }  // namespace style::properties
+
+namespace style::values::specified {
+
+float ResolveCalcLengthPx(std::string_view expr, float containing_px,
+                          float font_size, float root_font_size,
+                          float vw_px, float vh_px) {
+  auto res = style::values::generics::calc::evaluate_calc_px(
+      expr, containing_px, font_size, root_font_size, vw_px, vh_px);
+  return res.value_or(0.0f);
+}
+
+}  // namespace style::values::specified

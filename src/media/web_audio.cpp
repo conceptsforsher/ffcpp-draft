@@ -305,6 +305,50 @@ void StereoPannerNode::processQuantum(const std::vector<std::vector<float>>& inp
   }
 }
 
+void DynamicsCompressorNode::processQuantum(
+    const std::vector<std::vector<float>>& input,
+    std::vector<std::vector<float>>& output,
+    size_t frameCount, size_t /*startFrame*/) {
+  if (input.empty() || output.empty()) return;
+  float sr = static_cast<float>(std::max<uint32_t>(1, mSampleRate));
+  float atkCoef = std::exp(-1.0f / std::max(1.0f, std::max(0.0001f, attackSec) * sr));
+  float relCoef = std::exp(-1.0f / std::max(1.0f, std::max(0.0001f, releaseSec) * sr));
+  float r = std::max(1.0f, ratio);
+  float halfKnee = std::max(0.0f, kneeDb) * 0.5f;
+
+  float lastRed = 0.0f;
+  for (size_t i = 0; i < frameCount; ++i) {
+    // Пиковый детектор по всем каналам (linked stereo)
+    float peak = 0.0f;
+    for (size_t c = 0; c < input.size(); ++c) {
+      peak = std::max(peak, std::fabs(input[c][i]));
+    }
+    float levelDb = (peak > 1e-6f) ? (20.0f * std::log10(peak)) : -120.0f;
+    if (levelDb > mEnvDb) {
+      mEnvDb = atkCoef * mEnvDb + (1.0f - atkCoef) * levelDb;
+    } else {
+      mEnvDb = relCoef * mEnvDb + (1.0f - relCoef) * levelDb;
+    }
+
+    // Soft-knee кривая сжатия (W3C Web Audio DynamicsCompressorNode)
+    float overDb = mEnvDb - thresholdDb;
+    float gainDb = 0.0f;
+    if (halfKnee > 0.0f && overDb > -halfKnee && overDb < halfKnee) {
+      float x = overDb + halfKnee;
+      gainDb = (1.0f / r - 1.0f) * (x * x) / (4.0f * halfKnee);
+    } else if (overDb >= halfKnee) {
+      gainDb = (thresholdDb + overDb / r) - mEnvDb;
+    }
+    lastRed = gainDb;
+    float linGain = std::pow(10.0f, gainDb / 20.0f);
+    for (size_t c = 0; c < output.size(); ++c) {
+      float s = (c < input.size()) ? input[c][i] : input[0][i];
+      output[c][i] = s * linGain;
+    }
+  }
+  mLastReductionDb = lastRed;
+}
+
 AnalyserNode::AnalyserNode(uint32_t sampleRate, size_t fftSize)
     : AudioNode(sampleRate),
       mFftSize(std::clamp(NextPowerOfTwo(fftSize), size_t{32}, size_t{32768})),
@@ -401,6 +445,16 @@ DelayNode* OfflineAudioContext::createDelay(double delaySeconds,
 
 StereoPannerNode* OfflineAudioContext::createStereoPanner(float pan) {
   auto n = std::make_unique<StereoPannerNode>(mSampleRate, pan);
+  auto* raw = n.get();
+  mNodes.push_back(std::move(n));
+  return raw;
+}
+
+DynamicsCompressorNode* OfflineAudioContext::createDynamicsCompressor(
+    float thresholdDb, float kneeDb, float ratio,
+    float attackSec, float releaseSec) {
+  auto n = std::make_unique<DynamicsCompressorNode>(
+      mSampleRate, thresholdDb, kneeDb, ratio, attackSec, releaseSec);
   auto* raw = n.get();
   mNodes.push_back(std::move(n));
   return raw;

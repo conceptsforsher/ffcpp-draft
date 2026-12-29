@@ -38,6 +38,7 @@
 #include "platform/prefs/preferences.hpp"
 #include "security/cors_sri.hpp"
 #include "security/csp.hpp"
+#include "security/isolation_and_webauthn.hpp"
 #include "security/referrer_policy.hpp"
 #include "security/site_security.hpp"
 #include "security/url_classifier.hpp"
@@ -289,6 +290,21 @@ class BrowserTab {
   const security::csp::CspContext& csp() const noexcept { return mCsp; }
   security::ReferrerPolicy referrerPolicy() const noexcept { return mReferrerPolicy; }
   void setReferrerPolicy(security::ReferrerPolicy p) noexcept { mReferrerPolicy = p; }
+  const security::CrossOriginIsolationState& isolationState() const noexcept {
+    return mIsolation;
+  }
+  void setIsolationState(const security::CrossOriginIsolationState& st) {
+    mIsolation = st;
+    if (mDomBridge) mDomBridge->setCrossOriginIsolated(mIsolation.isCrossOriginIsolated());
+  }
+  bool isCrossOriginIsolated() const noexcept { return mIsolation.isCrossOriginIsolated(); }
+  const security::PermissionsPolicy& permissionsPolicy() const noexcept {
+    return mPermissionsPolicy;
+  }
+  void setPermissionsPolicy(const security::PermissionsPolicy& pp) {
+    mPermissionsPolicy = pp;
+    if (mDomBridge) mDomBridge->setPermissionsPolicy(mPermissionsPolicy);
+  }
 
   dom::Window& window() noexcept { return mWindow; }
   const dom::Window& window() const noexcept { return mWindow; }
@@ -314,6 +330,8 @@ class BrowserTab {
   security::csp::CspContext mCsp;
   security::ReferrerPolicy mReferrerPolicy{
       security::ReferrerPolicy::StrictOriginWhenCrossOrigin};
+  security::CrossOriginIsolationState mIsolation;
+  security::PermissionsPolicy mPermissionsPolicy;
   js::FetchHandler mFetchHandler;
   js::PermissionQueryFn mPermissionQueryHandler;
   FindInPageController mFinder;

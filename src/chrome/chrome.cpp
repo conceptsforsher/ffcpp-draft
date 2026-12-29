@@ -609,6 +609,8 @@ void BrowserTab::loadHtml(std::string_view html, std::string_view url,
 
   mJsRuntime = std::make_unique<js::Runtime>();
   mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
+  mDomBridge->setCrossOriginIsolated(mIsolation.isCrossOriginIsolated());
+  mDomBridge->setPermissionsPolicy(mPermissionsPolicy);
   if (mFetchHandler) {
     mDomBridge->setFetchHandler(mFetchHandler);
   }
@@ -1799,6 +1801,8 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
   std::vector<std::string> cspHeaders;
   std::vector<std::string> cspReportOnlyHeaders;
   security::ReferrerPolicy respRefPolicy = security::ReferrerPolicy::Empty;
+  security::CrossOriginIsolationState respIsolation;
+  security::PermissionsPolicy respPermissions;
   for (const auto& entry : httpResp.headers.Entries()) {
     std::string hName = entry.header.str();
     std::string hLow = ToLowerAscii(hName);
@@ -1807,6 +1811,12 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
       cspHeaders.push_back(entry.value);
     } else if (hLow == "content-security-policy-report-only") {
       cspReportOnlyHeaders.push_back(entry.value);
+    } else if (hLow == "cross-origin-opener-policy") {
+      respIsolation.coop = security::ParseCoopHeader(entry.value);
+    } else if (hLow == "cross-origin-embedder-policy") {
+      respIsolation.coep = security::ParseCoepHeader(entry.value);
+    } else if (hLow == "permissions-policy") {
+      respPermissions.parseHeader(entry.value);
     } else if (hLow == "referrer-policy") {
       auto parsedPolicy = security::ParseReferrerPolicyHeader(entry.value);
       if (parsedPolicy != security::ReferrerPolicy::Empty) {
@@ -1846,6 +1856,8 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
   httpCacheRef.Store(url, httpResp.statusCode, reqHeaderList, respHeaderList,
                      cacheBody, nowSec);
 
+  tab->setIsolationState(respIsolation);
+  tab->setPermissionsPolicy(respPermissions);
   res.mimeType = LoadSniffedPayload(*tab, httpResp.body, url, hintMime,
                                     charsetHint, jsEnabled, true, allowSniff,
                                     cspHeaders, cspReportOnlyHeaders, respRefPolicy);

@@ -19,6 +19,7 @@
 #include "dom/dom.hpp"
 #include "js/vm.hpp"
 #include "media/web_audio.hpp"
+#include "security/isolation_and_webauthn.hpp"
 #include "storage/indexed_db.hpp"
 
 namespace js {
@@ -76,6 +77,12 @@ class DomBridge {
   void setPermissionQueryHandler(PermissionQueryFn fn) {
     mPermissionQuery = std::move(fn);
   }
+  // Установка Cross-Origin Isolation (COOP+COEP) и Permissions-Policy документа.
+  void setCrossOriginIsolated(bool isolated);
+  void setPermissionsPolicy(const security::PermissionsPolicy& policy) {
+    mPermissionsPolicy = policy;
+  }
+  security::webauthn::WebAuthnAuthenticator& webAuthn() { return *mWebAuthn; }
 
   // Получить или создать кэшированную JS-обёртку для DOM-узла (сохраняет ===).
   JsObject* wrapNode(dom::Node* node);
@@ -126,6 +133,9 @@ class DomBridge {
   std::unordered_map<const dom::Element*, std::shared_ptr<media::MediaPlaybackController>>
       mMediaControllers;
   std::shared_ptr<std::string> mClipboardText;
+  bool mCrossOriginIsolated{false};
+  security::PermissionsPolicy mPermissionsPolicy;
+  std::shared_ptr<security::webauthn::WebAuthnAuthenticator> mWebAuthn;
   std::unordered_map<std::string, std::string> mImportMap;
   std::unordered_map<std::string, JsObject*> mModuleCache;
   JsObject* mSelectionObj{nullptr};

@@ -137,37 +137,64 @@ struct Length {
   }
 };
 
+// Реализация в src/style/properties/properties.cpp (во избежание циклического include с calc.hpp).
+float ResolveCalcLengthPx(std::string_view expr, float containing_px,
+                          float font_size, float root_font_size,
+                          float vw_px, float vh_px);
+
 struct LengthPercentage {
   bool is_percentage{false};
   bool is_auto{false};
+  bool is_calc{false};
   float percentage{0.0f};  // 0.5f для 50%
   Length length{Length::zero()};
+  std::string calc_expr;
+  float calc_font_size{16.0f};
+  float calc_root_font_size{16.0f};
+  float calc_vw{1280.0f};
+  float calc_vh{720.0f};
 
-  static constexpr LengthPercentage px(float v) noexcept {
+  static LengthPercentage px(float v) noexcept {
     LengthPercentage lp;
     lp.is_percentage = false;
     lp.length = Length::px(v);
     return lp;
   }
 
-  static constexpr LengthPercentage percent(float pct) noexcept {
+  static LengthPercentage percent(float pct) noexcept {
     LengthPercentage lp;
     lp.is_percentage = true;
     lp.percentage = pct / 100.0f;
     return lp;
   }
 
-  static constexpr LengthPercentage auto_() noexcept {
+  static LengthPercentage auto_() noexcept {
     LengthPercentage lp;
     lp.is_auto = true;
     lp.length = Length::auto_();
     return lp;
   }
 
+  static LengthPercentage calc(std::string expr, float font_size,
+                               float root_font_size, float vw, float vh) {
+    LengthPercentage lp;
+    lp.is_calc = true;
+    lp.calc_expr = std::move(expr);
+    lp.calc_font_size = font_size;
+    lp.calc_root_font_size = root_font_size;
+    lp.calc_vw = vw;
+    lp.calc_vh = vh;
+    return lp;
+  }
+
   float resolve(float containing_px, float font_size = 16.0f,
                 float root_font_size = 16.0f, float vw_px = 1280.0f,
-                float vh_px = 720.0f) const noexcept {
+                float vh_px = 720.0f) const {
     if (is_auto) return 0.0f;
+    if (is_calc) {
+      return ResolveCalcLengthPx(calc_expr, containing_px, calc_font_size,
+                                 calc_root_font_size, calc_vw, calc_vh);
+    }
     if (is_percentage) return percentage * containing_px;
     return length.to_px(font_size, root_font_size, vw_px, vh_px);
   }

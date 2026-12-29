@@ -50,6 +50,7 @@ struct Value {
   static Value I64(int64_t x) noexcept { Value r; r.type = ValType::I64; r.v.i64 = x; return r; }
   static Value F32(float x) noexcept { Value r; r.type = ValType::F32; r.v.f32 = x; return r; }
   static Value F64(double x) noexcept { Value r; r.type = ValType::F64; r.v.f64 = x; return r; }
+  static Value FuncRef(int32_t funcIdx) noexcept { Value r; r.type = ValType::FuncRef; r.v.i32 = funcIdx; return r; }
 };
 
 struct FuncType {
@@ -109,6 +110,7 @@ struct ElementSegment {
 };
 
 struct DataSegment {
+  bool passive{false};
   uint32_t memIndex{0};
   uint32_t offset{0};
   std::vector<uint8_t> bytes;
@@ -129,6 +131,7 @@ struct Module {
   std::vector<ElementSegment> elements;
   std::vector<CodeBody> codes;
   std::vector<DataSegment> dataSegments;
+  std::optional<uint32_t> dataCount;
 
   uint32_t importedFuncCount() const noexcept {
     uint32_t c = 0;
@@ -149,9 +152,18 @@ struct DecodeResult {
 bool ValidateModule(const uint8_t* data, size_t size, std::string* outError = nullptr);
 bool ValidateModule(const std::vector<uint8_t>& bytes, std::string* outError = nullptr);
 
-// Декодирование бинарного модуля WebAssembly 1.0.
+// Декодирование бинарного модуля WebAssembly (1.0 + Bulk Memory / Sign-Ext / Sat-Trunc / Multi-value / RefTypes).
 DecodeResult DecodeModule(const uint8_t* data, size_t size);
 DecodeResult DecodeModule(const std::vector<uint8_t>& bytes);
+
+// Результат ассемблирования WebAssembly Text Format (WAT -> .wasm бинарный модуль).
+struct WatResult {
+  bool ok{false};
+  std::string error;
+  std::vector<uint8_t> wasmBytes;
+};
+
+WatResult AssembleWat(std::string_view watSource);
 
 struct ExecResult {
   bool ok{true};
@@ -193,6 +205,8 @@ class Instance {
   std::vector<uint8_t> mMemory;
   std::vector<int32_t> mTable;  // индексы функций (-1 = null)
   std::vector<Value> mGlobals;
+  std::vector<std::vector<uint8_t>> mDataSegments;
+  std::vector<bool> mDataDropped;
   std::unordered_map<std::string, ExportDesc> mExports;
   uint64_t mStepLimit{10000000};
   uint64_t mSteps{0};

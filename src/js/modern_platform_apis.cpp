@@ -11,6 +11,7 @@
  */
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -19,7 +20,11 @@
 #include <vector>
 
 #include "js/dom_bridge.hpp"
+#include "media/containers.hpp"
+#include "media/wav_codec.hpp"
+#include "media/web_audio.hpp"
 #include "network/url/standard_url.hpp"
+#include "security/origin.hpp"
 
 namespace js {
 
@@ -749,6 +754,468 @@ void DomBridge::InstallModernPlatformApis() {
   if (docVal.isObject() && docVal.objVal) {
     docVal.objVal->defineData("getSelection", Value::Object(getSelFn));
   }
+
+  //===========================================================================
+  // 3. Cross-Origin Isolation (window.crossOriginIsolated) и Permissions-Policy
+  //===========================================================================
+  defGlobal("crossOriginIsolated", Value::Bool(mCrossOriginIsolated));
+  if (docVal.isObject() && docVal.objVal) {
+    auto* ppObj = mRt.newObject();
+    ppObj->defineData("allowsFeature", Value::Object(mRt.newNativeFunction(
+        "allowsFeature", [this](Runtime&, Value, const std::vector<Value>& a) {
+          if (a.empty()) return Value::Bool(false);
+          auto docOrig = security::Origin::fromUrl(mWindow.document().url);
+          auto targetOrig = (a.size() >= 2 && !a[1].isNullish())
+                                ? security::Origin::fromUrl(a[1].toString())
+                                : docOrig;
+          return Value::Bool(mPermissionsPolicy.isFeatureAllowed(
+              a[0].toString(), docOrig, targetOrig));
+        })));
+    ppObj->defineData("features", Value::Object(mRt.newNativeFunction(
+        "features", [this](Runtime& rt, Value, const std::vector<Value>&) {
+          std::vector<Value> arr;
+          for (const auto& f : mPermissionsPolicy.declaredFeatures()) {
+            arr.push_back(Value::String(f));
+          }
+          return Value::Object(rt.newArray(std::move(arr)));
+        })));
+    docVal.objVal->defineData("permissionsPolicy", Value::Object(ppObj));
+    docVal.objVal->defineData("featurePolicy", Value::Object(ppObj));
+  }
+
+  //===========================================================================
+  // 4. WebAuthn / FIDO2 (navigator.credentials.create / get)
+  //===========================================================================
+  if (!mWebAuthn) {
+    mWebAuthn = std::make_shared<security::webauthn::WebAuthnAuthenticator>();
+  }
+  auto extractBytes = [](const Value& v) -> std::vector<uint8_t> {
+    if (v.isObject() && v.objVal) {
+      if (v.objVal->kind() == ObjectKind::TypedArray) return v.objVal->rawBytes;
+      if (v.objVal->kind() == ObjectKind::Array) {
+        std::vector<uint8_t> out;
+        out.reserve(v.objVal->elements.size());
+        for (const auto& el : v.objVal->elements) {
+          out.push_back(static_cast<uint8_t>(el.toInt32() & 0xFF));
+        }
+        return out;
+      }
+    }
+    if (v.isString()) {
+      const std::string s = v.toString();
+      return std::vector<uint8_t>(s.begin(), s.end());
+    }
+    return {};
+  };
+  auto makeUint8Array = [](Runtime& rt, const std::vector<uint8_t>& bytes) -> Value {
+    auto* ta = rt.newTypedArray(TypedArrayKind::Uint8, bytes.size());
+    ta->rawBytes = bytes;
+    return Value::Object(ta);
+  };
+
+  Value navVal = mRt.globalObject()->get("navigator", &mRt, mRt.globalObject());
+  if (navVal.isObject() && navVal.objVal) {
+    auto* credsObj = mRt.newObject();
+    credsObj->defineData("create", Value::Object(mRt.newNativeFunction(
+        "create", [this, extractBytes, makeUint8Array](
+                      Runtime& rt, Value, const std::vector<Value>& a) {
+          auto* prom = rt.newPromise();
+          if (a.empty() || !a[0].isObject() || !a[0].objVal) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "Missing options")));
+            return Value::Object(prom);
+          }
+          Value pkVal = a[0].objVal->get("publicKey", &rt, a[0].objVal);
+          if (!pkVal.isObject() || !pkVal.objVal) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("NotSupportedError", "publicKey required")));
+            return Value::Object(prom);
+          }
+          auto docOrig = security::Origin::fromUrl(mWindow.document().url);
+          security::webauthn::CreateOptions opts;
+          opts.origin = docOrig.serialize();
+          opts.rpId = docOrig.host;
+          Value rpVal = pkVal.objVal->get("rp", &rt, pkVal.objVal);
+          if (rpVal.isObject() && rpVal.objVal) {
+            Value idV = rpVal.objVal->get("id", &rt, rpVal.objVal);
+            if (idV.isString() && !idV.toString().empty()) opts.rpId = idV.toString();
+          }
+          opts.challenge = extractBytes(pkVal.objVal->get("challenge", &rt, pkVal.objVal));
+          Value userVal = pkVal.objVal->get("user", &rt, pkVal.objVal);
+          if (userVal.isObject() && userVal.objVal) {
+            opts.userId = extractBytes(userVal.objVal->get("id", &rt, userVal.objVal));
+            opts.userName = userVal.objVal->get("name", &rt, userVal.objVal).toString();
+          }
+          auto att = mWebAuthn->makeCredential(opts);
+          if (!att.ok) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("NotAllowedError", att.error)));
+            return Value::Object(prom);
+          }
+          auto* credObj = rt.newObject();
+          credObj->defineData("type", Value::String("public-key"));
+          credObj->defineData("id", Value::String(security::webauthn::Base64UrlEncode(att.credentialId)));
+          credObj->defineData("rawId", makeUint8Array(rt, att.credentialId));
+          auto* respObj = rt.newObject();
+          std::vector<uint8_t> cdBytes(att.clientDataJson.begin(), att.clientDataJson.end());
+          respObj->defineData("clientDataJSON", makeUint8Array(rt, cdBytes));
+          respObj->defineData("attestationObject", makeUint8Array(rt, att.attestationObject));
+          respObj->defineData("authenticatorData", makeUint8Array(rt, att.authenticatorData));
+          respObj->defineData("publicKeyPem", Value::String(att.publicKeyPem));
+          credObj->defineData("response", Value::Object(respObj));
+          rt.resolvePromise(prom, Value::Object(credObj));
+          return Value::Object(prom);
+        })));
+
+    credsObj->defineData("get", Value::Object(mRt.newNativeFunction(
+        "get", [this, extractBytes, makeUint8Array](
+                   Runtime& rt, Value, const std::vector<Value>& a) {
+          auto* prom = rt.newPromise();
+          if (a.empty() || !a[0].isObject() || !a[0].objVal) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "Missing options")));
+            return Value::Object(prom);
+          }
+          Value pkVal = a[0].objVal->get("publicKey", &rt, a[0].objVal);
+          if (!pkVal.isObject() || !pkVal.objVal) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("NotSupportedError", "publicKey required")));
+            return Value::Object(prom);
+          }
+          auto docOrig = security::Origin::fromUrl(mWindow.document().url);
+          security::webauthn::GetOptions opts;
+          opts.origin = docOrig.serialize();
+          opts.rpId = docOrig.host;
+          Value rpIdV = pkVal.objVal->get("rpId", &rt, pkVal.objVal);
+          if (rpIdV.isString() && !rpIdV.toString().empty()) opts.rpId = rpIdV.toString();
+          opts.challenge = extractBytes(pkVal.objVal->get("challenge", &rt, pkVal.objVal));
+          Value allowV = pkVal.objVal->get("allowCredentials", &rt, pkVal.objVal);
+          if (allowV.isObject() && allowV.objVal && allowV.objVal->kind() == ObjectKind::Array) {
+            for (const auto& entry : allowV.objVal->elements) {
+              if (entry.isObject() && entry.objVal) {
+                auto cid = extractBytes(entry.objVal->get("id", &rt, entry.objVal));
+                if (!cid.empty()) opts.allowCredentialIds.push_back(std::move(cid));
+              }
+            }
+          }
+          auto asrt = mWebAuthn->getAssertion(opts);
+          if (!asrt.ok) {
+            rt.rejectPromise(prom, Value::Object(rt.newError("NotAllowedError", asrt.error)));
+            return Value::Object(prom);
+          }
+          auto* credObj = rt.newObject();
+          credObj->defineData("type", Value::String("public-key"));
+          credObj->defineData("id", Value::String(security::webauthn::Base64UrlEncode(asrt.credentialId)));
+          credObj->defineData("rawId", makeUint8Array(rt, asrt.credentialId));
+          auto* respObj = rt.newObject();
+          std::vector<uint8_t> cdBytes(asrt.clientDataJson.begin(), asrt.clientDataJson.end());
+          respObj->defineData("clientDataJSON", makeUint8Array(rt, cdBytes));
+          respObj->defineData("authenticatorData", makeUint8Array(rt, asrt.authenticatorData));
+          respObj->defineData("signature", makeUint8Array(rt, asrt.signatureDer));
+          respObj->defineData("userHandle", makeUint8Array(rt, asrt.userHandle));
+          credObj->defineData("response", Value::Object(respObj));
+          rt.resolvePromise(prom, Value::Object(credObj));
+          return Value::Object(prom);
+        })));
+    navVal.objVal->defineData("credentials", Value::Object(credsObj));
+  }
+
+  //===========================================================================
+  // 5. OfflineAudioContext (W3C Web Audio API поверх media::OfflineAudioContext)
+  //===========================================================================
+  defGlobal("OfflineAudioContext", Value::Object(mRt.newNativeFunction(
+      "OfflineAudioContext", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        uint32_t ch = a.size() > 0 ? static_cast<uint32_t>(std::max(1, a[0].toInt32())) : 2;
+        size_t len = a.size() > 1 ? static_cast<size_t>(std::max(1, a[1].toInt32())) : 44100;
+        uint32_t sr = a.size() > 2 ? static_cast<uint32_t>(std::max(8000, a[2].toInt32())) : 44100;
+        auto ctx = std::make_shared<media::OfflineAudioContext>(ch, len, sr);
+        auto* ctxObj = rt.newObject();
+        ctxObj->defineData("sampleRate", Value::Number(static_cast<double>(sr)));
+        ctxObj->defineData("length", Value::Number(static_cast<double>(len)));
+
+        auto wrapAudioNode = [ctx](Runtime& r, media::AudioNode* raw) -> JsObject* {
+          auto* n = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+          n->hostTag = "AudioNode";
+          n->hostPtr = raw;
+          n->defineData("connect", Value::Object(r.newNativeFunction(
+              "connect", [ctx, raw](Runtime&, Value, const std::vector<Value>& ca) {
+                if (!ca.empty() && ca[0].isObject() && ca[0].objVal &&
+                    ca[0].objVal->hostTag == "AudioNode" && ca[0].objVal->hostPtr) {
+                  raw->connect(static_cast<media::AudioNode*>(ca[0].objVal->hostPtr));
+                  return ca[0];
+                }
+                return Value::Undefined();
+              })));
+          return n;
+        };
+
+        auto* destObj = wrapAudioNode(rt, ctx->destination());
+        ctxObj->defineData("destination", Value::Object(destObj));
+
+        ctxObj->defineData("createOscillator", Value::Object(rt.newNativeFunction(
+            "createOscillator", [ctx, wrapAudioNode](Runtime& r, Value, const std::vector<Value>&) {
+              auto* osc = ctx->createOscillator(media::OscillatorType::Sine, 440.0);
+              auto* o = wrapAudioNode(r, osc);
+              auto* freqParam = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+              freqParam->hostGetter = [ctx, osc](Runtime&, const std::string& k) -> std::optional<Value> {
+                if (k == "value") return Value::Number(osc->frequencyHz);
+                return std::nullopt;
+              };
+              freqParam->hostSetter = [ctx, osc](Runtime&, const std::string& k, const Value& v) -> bool {
+                if (k == "value") { osc->frequencyHz = v.toNumber(); return true; }
+                return false;
+              };
+              o->defineData("frequency", Value::Object(freqParam));
+              o->defineData("start", Value::Object(r.newNativeFunction(
+                  "start", [](Runtime&, Value, const std::vector<Value>&) { return Value::Undefined(); })));
+              o->defineData("stop", Value::Object(r.newNativeFunction(
+                  "stop", [](Runtime&, Value, const std::vector<Value>&) { return Value::Undefined(); })));
+              return Value::Object(o);
+            })));
+
+        ctxObj->defineData("createGain", Value::Object(rt.newNativeFunction(
+            "createGain", [ctx, wrapAudioNode](Runtime& r, Value, const std::vector<Value>&) {
+              auto* g = ctx->createGain(1.0f);
+              auto* o = wrapAudioNode(r, g);
+              auto* gp = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+              gp->hostGetter = [ctx, g](Runtime&, const std::string& k) -> std::optional<Value> {
+                if (k == "value") return Value::Number(g->gain);
+                return std::nullopt;
+              };
+              gp->hostSetter = [ctx, g](Runtime&, const std::string& k, const Value& v) -> bool {
+                if (k == "value") { g->gain = static_cast<float>(v.toNumber()); return true; }
+                return false;
+              };
+              o->defineData("gain", Value::Object(gp));
+              return Value::Object(o);
+            })));
+
+        ctxObj->defineData("createDelay", Value::Object(rt.newNativeFunction(
+            "createDelay", [ctx, wrapAudioNode](Runtime& r, Value, const std::vector<Value>& da) {
+              double maxD = (!da.empty() && da[0].toNumber() > 0.0) ? da[0].toNumber() : 1.0;
+              auto* d = ctx->createDelay(0.0, maxD);
+              auto* o = wrapAudioNode(r, d);
+              auto* dp = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+              dp->hostGetter = [ctx, d](Runtime&, const std::string& k) -> std::optional<Value> {
+                if (k == "value") return Value::Number(d->delaySeconds);
+                return std::nullopt;
+              };
+              dp->hostSetter = [ctx, d](Runtime&, const std::string& k, const Value& v) -> bool {
+                if (k == "value") { d->delaySeconds = std::max(0.0, v.toNumber()); return true; }
+                return false;
+              };
+              o->defineData("delayTime", Value::Object(dp));
+              return Value::Object(o);
+            })));
+
+        ctxObj->defineData("createStereoPanner", Value::Object(rt.newNativeFunction(
+            "createStereoPanner", [ctx, wrapAudioNode](Runtime& r, Value, const std::vector<Value>&) {
+              auto* sp = ctx->createStereoPanner(0.0f);
+              auto* o = wrapAudioNode(r, sp);
+              auto* pp = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+              pp->hostGetter = [ctx, sp](Runtime&, const std::string& k) -> std::optional<Value> {
+                if (k == "value") return Value::Number(sp->pan);
+                return std::nullopt;
+              };
+              pp->hostSetter = [ctx, sp](Runtime&, const std::string& k, const Value& v) -> bool {
+                if (k == "value") { sp->pan = static_cast<float>(v.toNumber()); return true; }
+                return false;
+              };
+              o->defineData("pan", Value::Object(pp));
+              return Value::Object(o);
+            })));
+
+        ctxObj->defineData("createDynamicsCompressor", Value::Object(rt.newNativeFunction(
+            "createDynamicsCompressor", [ctx, wrapAudioNode](Runtime& r, Value, const std::vector<Value>&) {
+              auto* dc = ctx->createDynamicsCompressor();
+              auto* o = wrapAudioNode(r, dc);
+              auto mkParam = [ctx](Runtime& r2, float* field) -> JsObject* {
+                auto* p = r2.heap().allocate<JsObject>(ObjectKind::Host, r2.objectProto());
+                p->hostGetter = [ctx, field](Runtime&, const std::string& k) -> std::optional<Value> {
+                  if (k == "value") return Value::Number(*field);
+                  return std::nullopt;
+                };
+                p->hostSetter = [ctx, field](Runtime&, const std::string& k, const Value& v) -> bool {
+                  if (k == "value") { *field = static_cast<float>(v.toNumber()); return true; }
+                  return false;
+                };
+                return p;
+              };
+              o->defineData("threshold", Value::Object(mkParam(r, &dc->thresholdDb)));
+              o->defineData("knee", Value::Object(mkParam(r, &dc->kneeDb)));
+              o->defineData("ratio", Value::Object(mkParam(r, &dc->ratio)));
+              o->defineData("attack", Value::Object(mkParam(r, &dc->attackSec)));
+              o->defineData("release", Value::Object(mkParam(r, &dc->releaseSec)));
+              o->hostGetter = [ctx, dc](Runtime&, const std::string& k) -> std::optional<Value> {
+                if (k == "reduction") return Value::Number(dc->reductionDb());
+                return std::nullopt;
+              };
+              return Value::Object(o);
+            })));
+
+        ctxObj->defineData("startRendering", Value::Object(rt.newNativeFunction(
+            "startRendering", [ctx](Runtime& r, Value, const std::vector<Value>&) {
+              auto rendered = std::make_shared<media::AudioBuffer>(ctx->startRendering());
+              auto* bufObj = r.newObject();
+              bufObj->defineData("numberOfChannels", Value::Number(static_cast<double>(rendered->channels)));
+              bufObj->defineData("length", Value::Number(static_cast<double>(rendered->frameCount())));
+              bufObj->defineData("sampleRate", Value::Number(static_cast<double>(rendered->sampleRate)));
+              bufObj->defineData("duration", Value::Number(rendered->durationSeconds()));
+              bufObj->defineData("getChannelData", Value::Object(r.newNativeFunction(
+                  "getChannelData", [rendered](Runtime& r2, Value, const std::vector<Value>& ga) {
+                    size_t chIdx = ga.empty() ? 0 : static_cast<size_t>(std::max(0, ga[0].toInt32()));
+                    size_t frames = rendered->frameCount();
+                    auto* ta = r2.newTypedArray(TypedArrayKind::Float32, frames);
+                    if (chIdx < rendered->channels && frames > 0) {
+                      for (size_t i = 0; i < frames; ++i) {
+                        float sample = rendered->samples[i * rendered->channels + chIdx];
+                        std::memcpy(ta->rawBytes.data() + i * 4, &sample, 4);
+                      }
+                    }
+                    return Value::Object(ta);
+                  })));
+              auto* prom = r.newPromise();
+              r.resolvePromise(prom, Value::Object(bufObj));
+              return Value::Object(prom);
+            })));
+
+        return Value::Object(ctxObj);
+      })));
+
+  //===========================================================================
+  // 6. MediaSource Extensions (MSE: MediaSource + SourceBuffer)
+  //===========================================================================
+  auto* msCtor = mRt.newNativeFunction(
+      "MediaSource", [extractBytes](Runtime& rt, Value, const std::vector<Value>&) {
+        struct MseState {
+          std::string readyState{"open"};
+          double duration{0.0};
+          uint32_t timescale{1000};
+          double nextCursor{0.0};
+          media::MediaPlaybackController ctrl;
+        };
+        auto st = std::make_shared<MseState>();
+        auto* msObj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+        msObj->hostTag = "MediaSource";
+        msObj->hostGetter = [st](Runtime&, const std::string& k) -> std::optional<Value> {
+          if (k == "readyState") return Value::String(st->readyState);
+          if (k == "duration") return Value::Number(st->duration);
+          return std::nullopt;
+        };
+        msObj->hostSetter = [st](Runtime&, const std::string& k, const Value& v) -> bool {
+          if (k == "duration") {
+            st->duration = std::max(0.0, v.toNumber());
+            st->ctrl.setDuration(st->duration);
+            return true;
+          }
+          return false;
+        };
+        msObj->defineData("addSourceBuffer", Value::Object(rt.newNativeFunction(
+            "addSourceBuffer", [st, extractBytes](Runtime& r, Value, const std::vector<Value>& a) {
+              if (a.empty()) r.throwError("TypeError", "MIME type required");
+              auto* sb = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+              sb->hostTag = "SourceBuffer";
+              sb->defineData("mimeType", Value::String(a[0].toString()));
+              sb->defineData("updating", Value::Bool(false));
+              auto listeners = std::make_shared<std::unordered_map<std::string, std::vector<Value>>>();
+              sb->defineData("addEventListener", Value::Object(r.newNativeFunction(
+                  "addEventListener", [listeners](Runtime&, Value, const std::vector<Value>& la) {
+                    if (la.size() >= 2 && la[1].isCallable()) {
+                      (*listeners)[la[0].toString()].push_back(la[1]);
+                    }
+                    return Value::Undefined();
+                  })));
+              sb->hostGetter = [st](Runtime& r2, const std::string& k) -> std::optional<Value> {
+                if (k == "buffered") {
+                  auto* tr = r2.newObject();
+                  const auto& ranges = st->ctrl.buffered().ranges();
+                  tr->defineData("length", Value::Number(static_cast<double>(ranges.size())));
+                  tr->defineData("start", Value::Object(r2.newNativeFunction(
+                      "start", [st](Runtime& r3, Value, const std::vector<Value>& ia) {
+                        size_t idx = ia.empty() ? 0 : static_cast<size_t>(std::max(0, ia[0].toInt32()));
+                        const auto& rs = st->ctrl.buffered().ranges();
+                        if (idx >= rs.size()) r3.throwError("IndexSizeError", "Range index out of bounds");
+                        return Value::Number(rs[idx].start);
+                      })));
+                  tr->defineData("end", Value::Object(r2.newNativeFunction(
+                      "end", [st](Runtime& r3, Value, const std::vector<Value>& ia) {
+                        size_t idx = ia.empty() ? 0 : static_cast<size_t>(std::max(0, ia[0].toInt32()));
+                        const auto& rs = st->ctrl.buffered().ranges();
+                        if (idx >= rs.size()) r3.throwError("IndexSizeError", "Range index out of bounds");
+                        return Value::Number(rs[idx].end);
+                      })));
+                  return Value::Object(tr);
+                }
+                return std::nullopt;
+              };
+              sb->defineData("appendBuffer", Value::Object(r.newNativeFunction(
+                  "appendBuffer", [st, extractBytes, listeners, sb](
+                                      Runtime& r2, Value, const std::vector<Value>& ba) {
+                    if (ba.empty()) return Value::Undefined();
+                    auto bytes = extractBytes(ba[0]);
+                    if (!bytes.empty()) {
+                      double segStart = st->nextCursor;
+                      double segDur = 0.0;
+                      if (auto mp4 = media::ParseMp4Container(bytes)) {
+                        if (mp4->movieTimescale > 0) st->timescale = mp4->movieTimescale;
+                        if (!mp4->tracks.empty() && mp4->tracks[0].timescale > 0) {
+                          st->timescale = mp4->tracks[0].timescale;
+                        }
+                        if (mp4->isFragmented && !mp4->fragments.empty()) {
+                          const auto& f = mp4->fragments.back();
+                          segStart = static_cast<double>(f.baseMediaDecodeTime) /
+                                     static_cast<double>(std::max<uint32_t>(1, st->timescale));
+                          segDur = static_cast<double>(f.totalSampleDuration) /
+                                   static_cast<double>(std::max<uint32_t>(1, st->timescale));
+                        } else if (mp4->durationSeconds() > 0.0) {
+                          segDur = mp4->durationSeconds();
+                        }
+                      } else if (auto wav = media::DecodeWav(bytes)) {
+                        segDur = wav->durationSeconds();
+                      } else if (auto flac = media::ParseFlacHeader(bytes)) {
+                        segDur = flac->durationSeconds();
+                      }
+                      if (segDur > 0.0) {
+                        st->ctrl.appendMediaSegment(segStart, segStart + segDur, bytes.size());
+                        st->nextCursor = segStart + segDur;
+                        if (st->nextCursor > st->duration) {
+                          st->duration = st->nextCursor;
+                          st->ctrl.setDuration(st->duration);
+                        }
+                      }
+                    }
+                    auto it = listeners->find("updateend");
+                    if (it != listeners->end()) {
+                      auto* ev = r2.newObject();
+                      ev->defineData("type", Value::String("updateend"));
+                      for (const auto& cb : it->second) {
+                        r2.call(cb, Value::Object(sb), {Value::Object(ev)});
+                      }
+                    }
+                    return Value::Undefined();
+                  })));
+              return Value::Object(sb);
+            })));
+        msObj->defineData("endOfStream", Value::Object(rt.newNativeFunction(
+            "endOfStream", [st](Runtime&, Value, const std::vector<Value>&) {
+              st->readyState = "ended";
+              return Value::Undefined();
+            })));
+        return Value::Object(msObj);
+      });
+  msCtor->defineData("isTypeSupported", Value::Object(mRt.newNativeFunction(
+      "isTypeSupported", [](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.empty()) return Value::Bool(false);
+        std::string m = ToLowerAscii(a[0].toString());
+        bool ok = m.find("video/mp4") != std::string::npos ||
+                  m.find("audio/mp4") != std::string::npos ||
+                  m.find("audio/ogg") != std::string::npos ||
+                  m.find("audio/flac") != std::string::npos ||
+                  m.find("audio/wav") != std::string::npos;
+        return Value::Bool(ok);
+      })));
+  defGlobal("MediaSource", Value::Object(msCtor));
+}
+
+void DomBridge::setCrossOriginIsolated(bool isolated) {
+  mCrossOriginIsolated = isolated;
+  mRt.globalObject()->defineData("crossOriginIsolated", Value::Bool(isolated));
+  mRt.globalEnv()->define("crossOriginIsolated", Value::Bool(isolated), false, true);
 }
 
 //-----------------------------------------------------------------------------

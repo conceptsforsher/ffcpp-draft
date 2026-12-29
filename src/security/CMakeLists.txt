@@ -8,6 +8,7 @@ add_library(security STATIC
     url_classifier.cpp
     referrer_policy.cpp
     cert_verifier.cpp
+    isolation_and_webauthn.cpp
 )
 
 target_include_directories(security PUBLIC

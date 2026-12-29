@@ -191,7 +191,7 @@ bool SkipInstruction(BinaryReader& r, uint8_t op) noexcept {
     case 0x02:  // block
     case 0x03:  // loop
     case 0x04:  // if
-      return r.readByte(b);  // blocktype
+      return r.readVarI32(s32);  // blocktype (0x40 / valtype / typeidx)
     case 0x0C:  // br
     case 0x0D:  // br_if
     case 0x10:  // call
@@ -200,7 +200,23 @@ bool SkipInstruction(BinaryReader& r, uint8_t op) noexcept {
     case 0x22:  // local.tee
     case 0x23:  // global.get
     case 0x24:  // global.set
+    case 0x25:  // table.get
+    case 0x26:  // table.set
+    case 0xD2:  // ref.func
       return r.readVarU32(u);
+    case 0xD0:  // ref.null heaptype
+      return r.readByte(b);
+    case 0xFC: {  // Префиксные инструкции (sat-trunc, bulk memory, table.*)
+      uint32_t sub = 0;
+      if (!r.readVarU32(sub)) return false;
+      if (sub <= 7) return true;  // trunc_sat_*
+      if (sub == 8) return r.readVarU32(u) && r.readByte(b);  // memory.init
+      if (sub == 9) return r.readVarU32(u);                   // data.drop
+      if (sub == 10) return r.readByte(b) && r.readByte(b);   // memory.copy
+      if (sub == 11) return r.readByte(b);                    // memory.fill
+      if (sub == 15 || sub == 16 || sub == 17) return r.readVarU32(u);  // table.grow/size/fill
+      return true;
+    }
     case 0x0E: {  // br_table
       uint32_t count = 0;
       if (!r.readVarU32(count)) return false;
@@ -553,24 +569,48 @@ DecodeResult DecodeModule(const uint8_t* data, size_t size) {
         break;
       }
 
-      case 11: {  // Data section
+      case 11: {  // Data section (active + passive bulk-memory сегменты)
         uint32_t count = 0;
         if (!sr.readVarU32(count)) { res.error = "Malformed data section"; return res; }
         for (uint32_t i = 0; i < count; ++i) {
           DataSegment ds;
-          Value offVal;
+          uint32_t mode = 0;
+          if (!sr.readVarU32(mode)) { res.error = "Malformed data segment mode"; return res; }
+          if (mode == 1) {
+            ds.passive = true;
+          } else {
+            ds.passive = false;
+            if (mode == 2) {
+              if (!sr.readVarU32(ds.memIndex)) { res.error = "Malformed data memidx"; return res; }
+            } else if (mode == 0) {
+              ds.memIndex = 0;
+            } else {
+              res.error = "Unsupported data segment mode: " + std::to_string(mode);
+              return res;
+            }
+            Value offVal;
+            if (!sr.readInitExpr(offVal) || offVal.type != ValType::I32) {
+              res.error = "Malformed data segment offset";
+              return res;
+            }
+            ds.offset = static_cast<uint32_t>(offVal.v.i32);
+          }
           uint32_t len = 0;
-          if (!sr.readVarU32(ds.memIndex) || !sr.readInitExpr(offVal) ||
-              offVal.type != ValType::I32 || !sr.readVarU32(len) ||
-              len > sr.remaining()) {
-            res.error = "Malformed data segment";
+          if (!sr.readVarU32(len) || len > sr.remaining()) {
+            res.error = "Malformed data segment bytes";
             return res;
           }
-          ds.offset = static_cast<uint32_t>(offVal.v.i32);
           ds.bytes.assign(sr.data + sr.pos, sr.data + sr.pos + len);
           sr.pos += len;
           mod->dataSegments.push_back(std::move(ds));
         }
+        break;
+      }
+
+      case 12: {  // DataCount section (Bulk Memory proposal)
+        uint32_t dc = 0;
+        if (!sr.readVarU32(dc)) { res.error = "Malformed datacount section"; return res; }
+        mod->dataCount = dc;
         break;
       }
 
@@ -628,15 +668,22 @@ std::pair<std::shared_ptr<Instance>, std::string> Instance::Instantiate(
     }
   }
 
-  // Инициализируем линейную память и Data-сегменты
+  // Инициализируем линейную память и Data-сегменты (active копируем сразу, passive сохраняем для memory.init)
   if (module->hasMemory) {
     inst->mMemory.assign(static_cast<size_t>(module->memoryLimits.minPages) * kWasmPageSize, 0);
   }
-  for (const auto& ds : module->dataSegments) {
-    if (static_cast<uint64_t>(ds.offset) + ds.bytes.size() > inst->mMemory.size()) {
-      return {nullptr, "Data segment out of bounds of linear memory"};
+  inst->mDataSegments.reserve(module->dataSegments.size());
+  inst->mDataDropped.assign(module->dataSegments.size(), false);
+  for (size_t di = 0; di < module->dataSegments.size(); ++di) {
+    const auto& ds = module->dataSegments[di];
+    inst->mDataSegments.push_back(ds.bytes);
+    if (!ds.passive) {
+      if (static_cast<uint64_t>(ds.offset) + ds.bytes.size() > inst->mMemory.size()) {
+        return {nullptr, "Data segment out of bounds of linear memory"};
+      }
+      std::copy(ds.bytes.begin(), ds.bytes.end(), inst->mMemory.begin() + ds.offset);
+      inst->mDataDropped[di] = true;
     }
-    std::copy(ds.bytes.begin(), ds.bytes.end(), inst->mMemory.begin() + ds.offset);
   }
 
   // Инициализируем таблицу функций и Element-сегменты
@@ -810,25 +857,40 @@ ExecResult Instance::ExecuteFunction(uint32_t funcIndex,
       case 0x02:  // block
       case 0x03:  // loop
       case 0x04: {  // if
-        uint8_t bt = 0;
-        if (!r.readByte(bt)) return {false, "Truncated blocktype", {}};
-        size_t arity = (bt == 0x40) ? 0 : 1;
+        int32_t bt = 0;
+        if (!r.readVarI32(bt)) return {false, "Truncated blocktype", {}};
+        size_t paramArity = 0;
+        size_t arity = 0;
+        if (bt == -64) {  // 0x40 (empty blocktype)
+          arity = 0;
+        } else if (bt < 0) {  // single value type (i32/i64/f32/f64/funcref)
+          arity = 1;
+        } else {
+          uint32_t tidx = static_cast<uint32_t>(bt);
+          if (tidx >= mModule->types.size()) {
+            return {false, "Blocktype type index out of bounds", {}};
+          }
+          paramArity = mModule->types[tidx].params.size();
+          arity = mModule->types[tidx].results.size();
+        }
         auto targets = ScanBlockTargets(body.exprBytes, r.pos);
         if (!targets.found) return {false, "Unmatched block/loop/if", {}};
 
         if (op == 0x04) {  // if
           auto cond = pop();
           if (!cond) return {false, "Stack underflow on if", {}};
+          size_t baseH = stack.size() >= paramArity ? (stack.size() - paramArity) : 0;
           if (cond->v.i32 != 0) {
-            labels.push_back({false, r.pos, targets.endPos, stack.size(), arity});
+            labels.push_back({false, r.pos, targets.endPos, baseH, arity});
           } else if (targets.hasElse) {
-            labels.push_back({false, targets.elsePos, targets.endPos, stack.size(), arity});
+            labels.push_back({false, targets.elsePos, targets.endPos, baseH, arity});
             r.pos = targets.elsePos;
           } else {
             r.pos = targets.endPos + 1;
           }
         } else {
-          labels.push_back({op == 0x03, r.pos, targets.endPos, stack.size(), arity});
+          size_t baseH = stack.size() >= paramArity ? (stack.size() - paramArity) : 0;
+          labels.push_back({op == 0x03, r.pos, targets.endPos, baseH, arity});
         }
         break;
       }
@@ -1269,6 +1331,247 @@ ExecResult Instance::ExecuteFunction(uint32_t funcIndex,
       case 0xB9: { auto a = pop(); if (!a) return {false, "Underflow", {}}; stack.push_back(Value::F64(static_cast<double>(a->v.i64))); break; }
       case 0xBB: { auto a = pop(); if (!a) return {false, "Underflow", {}}; stack.push_back(Value::F64(static_cast<double>(a->v.f32))); break; }
       case 0xB6: { auto a = pop(); if (!a) return {false, "Underflow", {}}; stack.push_back(Value::F32(static_cast<float>(a->v.f64))); break; }
+
+      // --- Sign-Extension Operators (0xC0..0xC4) ---
+      case 0xC0: { auto a = pop(); if (!a) return {false, "Underflow", {}}; stack.push_back(Value::I32(static_cast<int32_t>(static_cast<int8_t>(a->v.i32)))); break; }
+      case 0xC1: { auto a = pop(); if (!a) return {false, "Underflow", {}}; stack.push_back(Value::I32(static_cast<int32_t>(static_cast<int16_t>(a->v.i32)))); break; }
+      case 0xC2: { auto a = pop(); if (!a) return {false, "Underflow", {}}; stack.push_back(Value::I64(static_cast<int64_t>(static_cast<int8_t>(a->v.i64)))); break; }
+      case 0xC3: { auto a = pop(); if (!a) return {false, "Underflow", {}}; stack.push_back(Value::I64(static_cast<int64_t>(static_cast<int16_t>(a->v.i64)))); break; }
+      case 0xC4: { auto a = pop(); if (!a) return {false, "Underflow", {}}; stack.push_back(Value::I64(static_cast<int64_t>(static_cast<int32_t>(a->v.i64)))); break; }
+
+      // --- Reference Types (funcref) & Table Get/Set ---
+      case 0x25: {  // table.get
+        uint32_t tidx = 0;
+        if (!r.readVarU32(tidx) || tidx != 0) return {false, "Invalid table.get index", {}};
+        auto idxV = pop();
+        if (!idxV) return {false, "Underflow on table.get", {}};
+        uint32_t idx = static_cast<uint32_t>(idxV->v.i32);
+        if (idx >= mTable.size()) return {false, "table.get out of bounds", {}};
+        stack.push_back(Value::FuncRef(mTable[idx]));
+        break;
+      }
+      case 0x26: {  // table.set
+        uint32_t tidx = 0;
+        if (!r.readVarU32(tidx) || tidx != 0) return {false, "Invalid table.set index", {}};
+        auto valV = pop(), idxV = pop();
+        if (!valV || !idxV) return {false, "Underflow on table.set", {}};
+        uint32_t idx = static_cast<uint32_t>(idxV->v.i32);
+        if (idx >= mTable.size()) return {false, "table.set out of bounds", {}};
+        mTable[idx] = valV->v.i32;
+        break;
+      }
+      case 0xD0: {  // ref.null
+        uint8_t ht = 0;
+        if (!r.readByte(ht)) return {false, "Malformed ref.null", {}};
+        stack.push_back(Value::FuncRef(-1));
+        break;
+      }
+      case 0xD1: {  // ref.is_null
+        auto v = pop();
+        if (!v) return {false, "Underflow on ref.is_null", {}};
+        stack.push_back(Value::I32(v->v.i32 < 0 ? 1 : 0));
+        break;
+      }
+      case 0xD2: {  // ref.func
+        uint32_t fi = 0;
+        if (!r.readVarU32(fi)) return {false, "Malformed ref.func", {}};
+        stack.push_back(Value::FuncRef(static_cast<int32_t>(fi)));
+        break;
+      }
+
+      // --- 0xFC Префикс: Saturating Truncation, Bulk Memory, Table Ops ---
+      case 0xFC: {
+        uint32_t sub = 0;
+        if (!r.readVarU32(sub)) return {false, "Malformed 0xFC opcode", {}};
+        switch (sub) {
+          case 0: {  // i32.trunc_sat_f32_s
+            auto a = pop(); if (!a) return {false, "Underflow", {}};
+            float x = a->v.f32;
+            int32_t out = 0;
+            if (!std::isnan(x)) {
+              if (x >= 2147483648.0f) out = std::numeric_limits<int32_t>::max();
+              else if (x <= -2147483648.0f) out = std::numeric_limits<int32_t>::min();
+              else out = static_cast<int32_t>(std::trunc(x));
+            }
+            stack.push_back(Value::I32(out));
+            break;
+          }
+          case 1: {  // i32.trunc_sat_f32_u
+            auto a = pop(); if (!a) return {false, "Underflow", {}};
+            float x = a->v.f32;
+            uint32_t out = 0;
+            if (!std::isnan(x) && x > 0.0f) {
+              if (x >= 4294967296.0f) out = std::numeric_limits<uint32_t>::max();
+              else out = static_cast<uint32_t>(std::trunc(x));
+            }
+            stack.push_back(Value::I32(static_cast<int32_t>(out)));
+            break;
+          }
+          case 2: {  // i32.trunc_sat_f64_s
+            auto a = pop(); if (!a) return {false, "Underflow", {}};
+            double x = a->v.f64;
+            int32_t out = 0;
+            if (!std::isnan(x)) {
+              if (x >= 2147483647.0) out = std::numeric_limits<int32_t>::max();
+              else if (x <= -2147483648.0) out = std::numeric_limits<int32_t>::min();
+              else out = static_cast<int32_t>(std::trunc(x));
+            }
+            stack.push_back(Value::I32(out));
+            break;
+          }
+          case 3: {  // i32.trunc_sat_f64_u
+            auto a = pop(); if (!a) return {false, "Underflow", {}};
+            double x = a->v.f64;
+            uint32_t out = 0;
+            if (!std::isnan(x) && x > 0.0) {
+              if (x >= 4294967295.0) out = std::numeric_limits<uint32_t>::max();
+              else out = static_cast<uint32_t>(std::trunc(x));
+            }
+            stack.push_back(Value::I32(static_cast<int32_t>(out)));
+            break;
+          }
+          case 4: {  // i64.trunc_sat_f32_s
+            auto a = pop(); if (!a) return {false, "Underflow", {}};
+            float x = a->v.f32;
+            int64_t out = 0;
+            if (!std::isnan(x)) {
+              if (x >= 9223372036854775808.0f) out = std::numeric_limits<int64_t>::max();
+              else if (x <= -9223372036854775808.0f) out = std::numeric_limits<int64_t>::min();
+              else out = static_cast<int64_t>(std::trunc(x));
+            }
+            stack.push_back(Value::I64(out));
+            break;
+          }
+          case 5: {  // i64.trunc_sat_f32_u
+            auto a = pop(); if (!a) return {false, "Underflow", {}};
+            float x = a->v.f32;
+            uint64_t out = 0;
+            if (!std::isnan(x) && x > 0.0f) {
+              if (x >= 18446744073709551616.0f) out = std::numeric_limits<uint64_t>::max();
+              else out = static_cast<uint64_t>(std::trunc(x));
+            }
+            stack.push_back(Value::I64(static_cast<int64_t>(out)));
+            break;
+          }
+          case 6: {  // i64.trunc_sat_f64_s
+            auto a = pop(); if (!a) return {false, "Underflow", {}};
+            double x = a->v.f64;
+            int64_t out = 0;
+            if (!std::isnan(x)) {
+              if (x >= 9223372036854775808.0) out = std::numeric_limits<int64_t>::max();
+              else if (x <= -9223372036854775808.0) out = std::numeric_limits<int64_t>::min();
+              else out = static_cast<int64_t>(std::trunc(x));
+            }
+            stack.push_back(Value::I64(out));
+            break;
+          }
+          case 7: {  // i64.trunc_sat_f64_u
+            auto a = pop(); if (!a) return {false, "Underflow", {}};
+            double x = a->v.f64;
+            uint64_t out = 0;
+            if (!std::isnan(x) && x > 0.0) {
+              if (x >= 18446744073709551616.0) out = std::numeric_limits<uint64_t>::max();
+              else out = static_cast<uint64_t>(std::trunc(x));
+            }
+            stack.push_back(Value::I64(static_cast<int64_t>(out)));
+            break;
+          }
+          case 8: {  // memory.init segidx memidx
+            uint32_t segIdx = 0;
+            uint8_t memIdx = 0;
+            if (!r.readVarU32(segIdx) || !r.readByte(memIdx)) {
+              return {false, "Malformed memory.init", {}};
+            }
+            auto lenV = pop(), srcV = pop(), dstV = pop();
+            if (!lenV || !srcV || !dstV) return {false, "Underflow on memory.init", {}};
+            if (segIdx >= mDataSegments.size()) {
+              return {false, "memory.init invalid segment index", {}};
+            }
+            uint64_t dst = static_cast<uint32_t>(dstV->v.i32);
+            uint64_t src = static_cast<uint32_t>(srcV->v.i32);
+            uint64_t n = static_cast<uint32_t>(lenV->v.i32);
+            const auto& seg = mDataSegments[segIdx];
+            size_t segAvail = mDataDropped[segIdx] ? 0 : seg.size();
+            if (src + n > segAvail || dst + n > mMemory.size()) {
+              return {false, "memory.init out of bounds", {}};
+            }
+            if (n > 0) std::memcpy(mMemory.data() + dst, seg.data() + src, static_cast<size_t>(n));
+            break;
+          }
+          case 9: {  // data.drop segidx
+            uint32_t segIdx = 0;
+            if (!r.readVarU32(segIdx) || segIdx >= mDataDropped.size()) {
+              return {false, "Malformed data.drop", {}};
+            }
+            mDataDropped[segIdx] = true;
+            break;
+          }
+          case 10: {  // memory.copy dstMem srcMem
+            uint8_t m1 = 0, m2 = 0;
+            if (!r.readByte(m1) || !r.readByte(m2)) return {false, "Malformed memory.copy", {}};
+            auto lenV = pop(), srcV = pop(), dstV = pop();
+            if (!lenV || !srcV || !dstV) return {false, "Underflow on memory.copy", {}};
+            uint64_t dst = static_cast<uint32_t>(dstV->v.i32);
+            uint64_t src = static_cast<uint32_t>(srcV->v.i32);
+            uint64_t n = static_cast<uint32_t>(lenV->v.i32);
+            if (dst + n > mMemory.size() || src + n > mMemory.size()) {
+              return {false, "memory.copy out of bounds", {}};
+            }
+            if (n > 0) std::memmove(mMemory.data() + dst, mMemory.data() + src, static_cast<size_t>(n));
+            break;
+          }
+          case 11: {  // memory.fill memIdx
+            uint8_t m = 0;
+            if (!r.readByte(m)) return {false, "Malformed memory.fill", {}};
+            auto lenV = pop(), valV = pop(), dstV = pop();
+            if (!lenV || !valV || !dstV) return {false, "Underflow on memory.fill", {}};
+            uint64_t dst = static_cast<uint32_t>(dstV->v.i32);
+            uint64_t n = static_cast<uint32_t>(lenV->v.i32);
+            if (dst + n > mMemory.size()) {
+              return {false, "memory.fill out of bounds", {}};
+            }
+            if (n > 0) std::memset(mMemory.data() + dst, valV->v.i32 & 0xFF, static_cast<size_t>(n));
+            break;
+          }
+          case 15: {  // table.grow
+            uint32_t tidx = 0;
+            if (!r.readVarU32(tidx) || tidx != 0) return {false, "Invalid table.grow", {}};
+            auto deltaV = pop(), initV = pop();
+            if (!deltaV || !initV) return {false, "Underflow on table.grow", {}};
+            uint32_t oldSz = static_cast<uint32_t>(mTable.size());
+            uint32_t add = static_cast<uint32_t>(deltaV->v.i32);
+            uint64_t newSz = static_cast<uint64_t>(oldSz) + add;
+            uint32_t maxAllowed = mModule->tableLimits.maxPages.value_or(65536u);
+            if (newSz > maxAllowed || newSz > 65536u) {
+              stack.push_back(Value::I32(-1));
+            } else {
+              mTable.resize(static_cast<size_t>(newSz), initV->v.i32);
+              stack.push_back(Value::I32(static_cast<int32_t>(oldSz)));
+            }
+            break;
+          }
+          case 16: {  // table.size
+            uint32_t tidx = 0;
+            if (!r.readVarU32(tidx) || tidx != 0) return {false, "Invalid table.size", {}};
+            stack.push_back(Value::I32(static_cast<int32_t>(mTable.size())));
+            break;
+          }
+          case 17: {  // table.fill
+            uint32_t tidx = 0;
+            if (!r.readVarU32(tidx) || tidx != 0) return {false, "Invalid table.fill", {}};
+            auto lenV = pop(), valV = pop(), dstV = pop();
+            if (!lenV || !valV || !dstV) return {false, "Underflow on table.fill", {}};
+            uint64_t dst = static_cast<uint32_t>(dstV->v.i32);
+            uint64_t n = static_cast<uint32_t>(lenV->v.i32);
+            if (dst + n > mTable.size()) return {false, "table.fill out of bounds", {}};
+            for (uint64_t k = 0; k < n; ++k) mTable[static_cast<size_t>(dst + k)] = valV->v.i32;
+            break;
+          }
+          default:
+            return {false, "Unsupported 0xFC sub-opcode: " + std::to_string(sub), {}};
+        }
+        break;
+      }
 
       default:
         return {false, "Unsupported Wasm opcode: " + std::to_string(op), {}};

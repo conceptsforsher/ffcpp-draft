@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "network/http/http_head.hpp"
+#include "network/http/proxy_and_pool.hpp"
 
 namespace network::http {
 
@@ -26,6 +27,9 @@ struct HttpClientOptions {
   bool followRedirects{true};
   bool decompressBody{true};
   bool verifyTls{true};
+  bool enableKeepAlive{true};
+  size_t maxIdleConnectionsPerHost{6};
+  ProxyConfig proxy{};
   size_t maxBodySize{64 * 1024 * 1024};
   std::string userAgent{
       "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"};
@@ -59,13 +63,27 @@ struct HttpClientResponse {
 // FFCPP_HAS_OPENSSL) и zlib (при FFCPP_HAS_ZLIB).
 class HttpClient {
  public:
-  HttpClient() = default;
-  explicit HttpClient(HttpClientOptions options) : mOptions(std::move(options)) {}
+  HttpClient()
+      : mPool(std::make_shared<HttpConnectionPool>()) {}
+  explicit HttpClient(HttpClientOptions options)
+      : mOptions(std::move(options)),
+        mPool(std::make_shared<HttpConnectionPool>(
+            mOptions.maxIdleConnectionsPerHost)) {}
 
-  void SetOptions(const HttpClientOptions& options) { mOptions = options; }
+  void SetOptions(const HttpClientOptions& options) {
+    mOptions = options;
+    if (mPool) mPool->clear();
+  }
   const HttpClientOptions& Options() const noexcept { return mOptions; }
+  ConnectionPoolStats PoolStats() const {
+    return mPool ? mPool->stats() : ConnectionPoolStats{};
+  }
+  void ClearConnectionPool() const {
+    if (mPool) mPool->clear();
+  }
 
-  // Выполнение запроса с поддержкой редиректов, chunked и gzip/deflate.
+  // Выполнение запроса с поддержкой редиректов, Keep-Alive пула, прокси (HTTP/SOCKS5),
+  // chunked и gzip/deflate.
   [[nodiscard]] HttpClientResponse Send(const HttpClientRequest& request) const;
 
   // Удобные обёртки.
@@ -81,6 +99,7 @@ class HttpClient {
 
  private:
   HttpClientOptions mOptions;
+  std::shared_ptr<HttpConnectionPool> mPool;
 };
 
 // Декомпрессия gzip / deflate (доступна при сборке с FFCPP_HAS_ZLIB).
@@ -138,6 +157,9 @@ class LocalHttpServer {
     return mRunning.load(std::memory_order_acquire);
   }
   uint16_t Port() const noexcept { return mPort; }
+  uint64_t AcceptedConnections() const noexcept {
+    return mAcceptedConnections.load(std::memory_order_acquire);
+  }
   std::string BaseUrl() const {
     return mPort ? "http://127.0.0.1:" + std::to_string(mPort) : "";
   }
@@ -165,6 +187,7 @@ class LocalHttpServer {
   int mListenFd{-1};
   int mWakePipe[2]{-1, -1};
   uint16_t mPort{0};
+  std::atomic<uint64_t> mAcceptedConnections{0};
   std::atomic<bool> mRunning{false};
   std::thread mAcceptThread;
   std::mutex mWorkersMutex;
