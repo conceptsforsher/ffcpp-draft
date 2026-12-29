@@ -39,3 +39,7 @@ add_test(NAME webrender_test COMMAND webrender_test)
 add_executable(layout_test layout_test.cpp)
 target_link_libraries(layout_test PRIVATE layout js)
 add_test(NAME layout_test COMMAND layout_test)
+
+add_executable(compositor_ipc_widget_test compositor_ipc_widget_test.cpp)
+target_link_libraries(compositor_ipc_widget_test PRIVATE compositor ipc widget)
+add_test(NAME compositor_ipc_widget_test COMMAND compositor_ipc_widget_test)
