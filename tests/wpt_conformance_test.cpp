@@ -213,10 +213,11 @@ void TestWebAssemblyJsImportsMemoryAndChromeHotkeys() {
         0x0B
     ]);
     WebAssembly.instantiate(bytes, { env: { scale: (x) => x * 3 + 1 } })
-      .then(({ instance }) => {
-        const res = instance.exports.run(14);  // 14*3+1 = 43
+      .then((res) => {
+        const instance = res.instance;
+        const val = instance.exports.run(14);  // 14*3+1 = 43
         const memByte = instance.exports.memory.buffer[0];
-        wasmOut = res + "|" + memByte + "|" + instance.exports.memory.byteLength;
+        wasmOut = val + "|" + memByte + "|" + instance.exports.memory.byteLength;
       });
   )JS");
   rt.drainMicrotasks();

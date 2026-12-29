@@ -572,6 +572,12 @@ EvalResult Runtime::evaluate(std::string_view source) {
 
 Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
                             Environment* env, Value thisVal) {
+  // Защита от переполнения стека вызовов при глубокой рекурсии JS (в т.ч. под ASan)
+  constexpr size_t kMaxCallDepth = 128;
+  if (mFrames.size() >= kMaxCallDepth) {
+    throwError("RangeError", "Maximum call stack size exceeded");
+  }
+
   // Hoisting var и function-деклараций в начале чанка (как в SpiderMonkey)
   for (const auto& vName : chunk->hoistedVars) {
     if (!env->hasOwn(vName)) env->define(vName, Value::Undefined(), false, true);

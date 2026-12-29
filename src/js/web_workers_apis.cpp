@@ -635,14 +635,18 @@ void DomBridge::InstallWorkersAndRealtimeApis() {
         workerObj->defineData("onerror", Value::Null());
 
         // Внутри воркера: self.postMessage(data) -> доставка в host workerObj.onmessage
+        // Используем weak_ptr, чтобы разорвать цикл владения WorkerState <-> Runtime!
         st->wrt->globalObject()->defineData("onmessage", Value::Null());
         st->wrt->globalEnv()->define("onmessage", Value::Null(), false, true);
+        std::weak_ptr<WorkerState> weakSt = st;
         auto postFromWorker = st->wrt->newNativeFunction(
-            "postMessage", [this, workerObj, st](Runtime& wr, Value, const std::vector<Value>& pa) {
-              if (st->terminated) return Value::Undefined();
+            "postMessage", [this, workerObj, weakSt](Runtime& wr, Value, const std::vector<Value>& pa) {
+              auto locked = weakSt.lock();
+              if (!locked || locked->terminated) return Value::Undefined();
               std::string payloadJson = pa.empty() ? "null" : JsonStringify(wr, pa[0]);
-              mRt.enqueueMicrotask([this, workerObj, st, payloadJson]() {
-                if (st->terminated) return;
+              mRt.enqueueMicrotask([this, workerObj, weakSt, payloadJson]() {
+                auto locked2 = weakSt.lock();
+                if (!locked2 || locked2->terminated) return;
                 Value onMsg = workerObj->get("onmessage", &mRt, workerObj);
                 if (onMsg.isCallable()) {
                   auto* ev = mRt.newObject();
@@ -655,6 +659,13 @@ void DomBridge::InstallWorkersAndRealtimeApis() {
             });
         st->wrt->globalObject()->defineData("postMessage", Value::Object(postFromWorker));
         st->wrt->globalEnv()->define("postMessage", Value::Object(postFromWorker), false, true);
+
+        mCleanupHooks.push_back([weakSt]() {
+          if (auto locked = weakSt.lock()) {
+            locked->terminated = true;
+            locked->wrt.reset();
+          }
+        });
 
         // Запускаем скрипт воркера в изолированном SpiderMonkey Runtime
         auto evalRes = st->wrt->evaluate(*source);
@@ -700,6 +711,7 @@ void DomBridge::InstallWorkersAndRealtimeApis() {
         workerObj->defineData("terminate", Value::Object(rt.newNativeFunction(
             "terminate", [st](Runtime&, Value, const std::vector<Value>&) {
               st->terminated = true;
+              st->wrt.reset();
               return Value::Undefined();
             })));
 
@@ -862,18 +874,30 @@ void DomBridge::InstallWorkersAndRealtimeApis() {
         InstallBasicWorkerBuiltins(wrt);
 
         auto listeners = std::make_shared<std::unordered_map<std::string, JsObject*>>();
+        std::weak_ptr<ServiceWorkerRegistrationState> weakState = state;
         auto addEvt = wrt.newNativeFunction(
-            "addEventListener", [listeners, state](Runtime& r2, Value, const std::vector<Value>& la) {
+            "addEventListener", [listeners, weakState](Runtime& r2, Value, const std::vector<Value>& la) {
               if (la.size() >= 2 && la[1].isCallable()) {
                 std::string evType = ToLowerAsciiW(la[0].toString());
                 (*listeners)[evType] = la[1].objVal;
                 r2.globalObject()->defineData("__sw_ev_" + evType, la[1], false, false, false);
-                if (evType == "fetch") state->fetchHandler = la[1].objVal;
+                if (evType == "fetch") {
+                  if (auto locked = weakState.lock()) {
+                    locked->fetchHandler = la[1].objVal;
+                  }
+                }
               }
               return Value::Undefined();
             });
         wrt.globalObject()->defineData("addEventListener", Value::Object(addEvt));
         wrt.globalEnv()->define("addEventListener", Value::Object(addEvt), false, true);
+        mCleanupHooks.push_back([weakState]() {
+          if (auto locked = weakState.lock()) {
+            locked->active = false;
+            locked->fetchHandler = nullptr;
+            locked->workerRuntime.reset();
+          }
+        });
 
         auto evalRes = wrt.evaluate(*src);
         wrt.drainMicrotasks();
