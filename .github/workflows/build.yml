@@ -60,6 +60,20 @@ jobs:
       - name: Запуск тестов Release
         run: ctest --test-dir build-release --output-on-failure --verbose
 
+      - name: Сквозная проверка бинарей firefox-headless и firefox-browser
+        run: |
+          ./build-release/src/headless/firefox-headless --version
+          ./build-release/src/headless/firefox-headless \
+            --url about:version \
+            --window-size 800x600 \
+            --screenshot /tmp/ci_about_version.png \
+            --eval-js "document.title" \
+            --dump-dom | grep -q "Firefox C++"
+          test -s /tmp/ci_about_version.png
+          python3 -c "d=open('/tmp/ci_about_version.png','rb').read(8); assert d[:4]==b'\x89PNG', d"
+          ./build-release/src/browser/firefox-browser --headless --url about:home --screenshot /tmp/ci_home.png
+          test -s /tmp/ci_home.png
+
   build-sanitizers:
     name: Debug ASan + UBSan (Ninja + CTest)
     needs: audit

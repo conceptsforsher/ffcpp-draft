@@ -51,10 +51,12 @@ void TestFullEndToEndHttpBrowser() {
 
   std::string observedCookieOnPage2;
 
+  using HV = network::http::HttpHeaderArray::HeaderVariety;
+
   server.RegisterRoute("GET", "/theme.css", [](const network::http::HttpServerRequest&) {
     network::http::HttpServerResponse r;
-    r.headers.SetHeader("Content-Type", "text/css");
-    r.headers.SetHeader("Cache-Control", "max-age=600");
+    (void)r.headers.SetHeader("Content-Type", "text/css", false, HV::eVarietyResponse);
+    (void)r.headers.SetHeader("Cache-Control", "max-age=600", false, HV::eVarietyResponse);
     r.body = R"(
       body { margin: 0; background-color: #f0f0f0; }
       #banner { height: 80px; background-color: #1144aa; color: #ffffff; }
@@ -66,9 +68,9 @@ void TestFullEndToEndHttpBrowser() {
 
   server.RegisterRoute("GET", "/index.html", [](const network::http::HttpServerRequest&) {
     network::http::HttpServerResponse r;
-    r.headers.SetHeader("Content-Type", "text/html; charset=utf-8");
-    r.headers.SetHeader("Set-Cookie", "session=ffcpp42; Path=/");
-    r.headers.SetHeader("Cache-Control", "max-age=300");
+    (void)r.headers.SetHeader("Content-Type", "text/html; charset=utf-8", false, HV::eVarietyResponse);
+    (void)r.headers.SetHeader("Set-Cookie", "session=ffcpp42; Path=/", true, HV::eVarietyResponse);
+    (void)r.headers.SetHeader("Cache-Control", "max-age=300", false, HV::eVarietyResponse);
     r.body = R"(<!doctype html>
 <html>
 <head>
@@ -95,9 +97,9 @@ void TestFullEndToEndHttpBrowser() {
   });
 
   server.RegisterRoute("GET", "/page2", [&](const network::http::HttpServerRequest& req) {
-    observedCookieOnPage2 = req.headers.GetHeader("Cookie");
+    observedCookieOnPage2 = std::string(req.headers.PeekHeader(network::http::headers::Cookie));
     network::http::HttpServerResponse r;
-    r.headers.SetHeader("Content-Type", "text/html");
+    (void)r.headers.SetHeader("Content-Type", "text/html", false, HV::eVarietyResponse);
     r.body = "<!doctype html><html><head><title>Page Two</title>"
              "<style>body{margin:0;background-color:#222222;}</style></head>"
              "<body><h1>Reached Page 2</h1></body></html>";
