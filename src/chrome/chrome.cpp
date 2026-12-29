@@ -323,8 +323,8 @@ DownloadItem DownloadManager::download(std::string_view rawUrl,
       mItems.push_back(item);
       return item;
     }
-    for (const auto& entry : resp.head.Headers().Entries()) {
-      if (ToLowerAscii(entry.name) == "set-cookie") {
+    for (const auto& entry : resp.headers.Entries()) {
+      if (ToLowerAscii(entry.header.str()) == "set-cookie") {
         std::istringstream iss(entry.value);
         std::string line;
         while (std::getline(iss, line)) {
