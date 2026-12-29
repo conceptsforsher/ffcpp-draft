@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -153,7 +154,7 @@ class Runtime {
   JsObject* mTypedArrayProto{nullptr};
 
   std::vector<Value> mStack;
-  std::vector<CallFrame> mFrames;
+  std::deque<CallFrame> mFrames;
   std::vector<GcCell*> mTempRoots;
   std::vector<std::function<void()>> mMicrotasks;
   std::vector<TimerEntry> mTimers;

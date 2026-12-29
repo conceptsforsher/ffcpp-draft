@@ -1212,15 +1212,16 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
         }
       }
     } catch (const JsException& ex) {
-      if (!f.tryStack.empty()) {
-        auto handler = f.tryStack.back();
-        f.tryStack.pop_back();
+      CallFrame& cur = mFrames.back();
+      if (!cur.tryStack.empty()) {
+        auto handler = cur.tryStack.back();
+        cur.tryStack.pop_back();
         mStack.resize(handler.stackDepth);
-        f.env = handler.env;
+        cur.env = handler.env;
         mStack.push_back(ex.thrown);
-        f.ip = handler.catchIp;
+        cur.ip = handler.catchIp;
       } else {
-        mStack.resize(f.stackBase);
+        mStack.resize(cur.stackBase);
         mFrames.pop_back();
         throw;
       }
