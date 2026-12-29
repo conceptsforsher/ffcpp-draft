@@ -1302,6 +1302,45 @@ class Compiler {
         restParam = expect(TokKind::Ident).text;
         break;
       }
+      // Поддержка деструктурирующих параметров ({ a, b = 1 } = {}) и ([x, y] = [])
+      if (at(TokKind::LBrace) || at(TokKind::LBracket)) {
+        uint32_t ln = cur().line;
+        std::string synth = "__param_" + std::to_string(params.size());
+        params.push_back(synth);
+
+        // Находим позицию сразу за парной закрывающей скобкой паттерна
+        TokKind openK = cur().kind;
+        TokKind closeK = (openK == TokKind::LBrace) ? TokKind::RBrace : TokKind::RBracket;
+        size_t scan = mPos;
+        int depth = 0;
+        while (scan < mToks.size()) {
+          if (mToks[scan].kind == openK) ++depth;
+          else if (mToks[scan].kind == closeK) {
+            if (--depth == 0) {
+              ++scan;
+              break;
+            }
+          }
+          ++scan;
+        }
+
+        fnChunk->emit(OpCode::GetVar, fnChunk->addString(synth), 0, ln);
+        size_t afterParamPos = scan;
+        if (scan < mToks.size() && mToks[scan].kind == TokKind::Eq) {
+          int32_t jNotUndef = fnChunk->emit(OpCode::JumpIfNotNullishKeep, 0, 0, ln);
+          fnChunk->emit(OpCode::Pop, 0, 0, ln);
+          size_t defPos = scan + 1;
+          Compiler defSub(mToks, defPos, fnChunk);
+          defSub.compileAssignment();
+          afterParamPos = defPos;
+          fnChunk->patchJump(jNotUndef, static_cast<int32_t>(fnChunk->code.size()));
+        }
+        Compiler patSub(mToks, mPos, fnChunk);
+        patSub.compileBindingPattern(0, true);
+        mPos = afterParamPos;
+        if (!match(TokKind::Comma)) break;
+        continue;
+      }
       std::string pName = expect(TokKind::Ident).text;
       params.push_back(pName);
       if (match(TokKind::Eq)) {

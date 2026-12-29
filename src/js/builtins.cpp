@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "js/intl_and_modern_builtins.hpp"
 #include "js/vm.hpp"
 
 namespace js {
@@ -1936,6 +1937,9 @@ void Runtime::InitBuiltins() {
   makeLog("warn");
   makeLog("error");
   defGlobal("console", Value::Object(consoleObj));
+
+  // Расширенные встроенные объекты (Intl, ArrayBuffer, DataView, WeakMap/Set, structuredClone)
+  InstallIntlAndModernBuiltins(*this);
 }
 
 }  // namespace js

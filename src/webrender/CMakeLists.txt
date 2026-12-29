@@ -5,6 +5,7 @@ add_library(webrender STATIC
     renderer.cpp
     image_decoder.cpp
     font_engine.cpp
+    pdf_export.cpp
 )
 
 target_include_directories(webrender

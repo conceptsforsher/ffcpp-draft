@@ -48,6 +48,8 @@ void PrintUsage(const char* prog) {
             << "  --user-pref <key=val>         Override libpref preference\n"
             << "  --load-extension <dir>        Load unpacked WebExtension directory\n"
             << "  --screenshot <path>           Save rendered PNG (.png) or PPM (.ppm)\n"
+            << "  --print-to-pdf <path.pdf>     Export rendered page as vector PDF 1.4\n"
+            << "  --reader-mode                 Transform page into Firefox Reader View\n"
             << "  --download <path>             Download URL payload to file via DownloadManager\n"
             << "  --dump-dom                    Print serialized DOM after scripts\n"
             << "  --dump-a11y                   Print W3C Accessibility Tree JSON\n"
@@ -91,6 +93,7 @@ void ApplyCliPref(platform::Preferences& prefs, std::string_view kv) {
 int main(int argc, char** argv) {
   std::string url = "about:home";
   std::string screenshotPath;
+  std::string pdfPath;
   std::string evalScript;
   std::string profileDir;
   std::string rdpCommand;
@@ -99,6 +102,7 @@ int main(int argc, char** argv) {
   int remoteDebugMaxRequests = 0;
   std::vector<std::string> userPrefs;
   std::vector<std::string> extensionDirs;
+  bool readerMode = false;
   bool dumpDom = false;
   bool dumpA11y = false;
   bool dumpConsole = false;
@@ -129,6 +133,10 @@ int main(int argc, char** argv) {
       extensionDirs.emplace_back(argv[++i]);
     } else if (arg == "--screenshot" && i + 1 < argc) {
       screenshotPath = argv[++i];
+    } else if (arg == "--print-to-pdf" && i + 1 < argc) {
+      pdfPath = argv[++i];
+    } else if (arg == "--reader-mode") {
+      readerMode = true;
     } else if (arg == "--eval-js" && i + 1 < argc) {
       evalScript = argv[++i];
     } else if (arg == "--rdp-command" && i + 1 < argc) {
@@ -247,6 +255,20 @@ int main(int argc, char** argv) {
       std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     tcp.stop();
+  }
+
+  if (readerMode) {
+    auto art = tab->extractReaderArticle();
+    std::string readerHtml =
+        chrome::ReaderModeExtractor::renderAboutReaderHtml(art, nav.finalUrl);
+    tab->loadHtml(readerHtml, "about:reader?url=" + nav.finalUrl, {}, false);
+  }
+
+  if (!pdfPath.empty()) {
+    if (!tab->exportPdf(pdfPath)) {
+      std::cerr << "Failed to export PDF to: " << pdfPath << "\n";
+      return 1;
+    }
   }
 
   if (!screenshotPath.empty()) {

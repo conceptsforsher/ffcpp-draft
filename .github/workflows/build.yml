@@ -69,21 +69,25 @@ jobs:
             --profile /tmp/ci_profile \
             --user-pref "browser.startup.homepage=about:version" \
             --screenshot /tmp/ci_about_version.png \
+            --print-to-pdf /tmp/ci_about_version.pdf \
             --eval-js "document.title" \
             --dump-a11y \
             --rdp-command '{"to":"root","type":"getDeviceDescription"}' \
             --dump-dom | grep -q "Firefox C++"
           test -s /tmp/ci_about_version.png
+          test -s /tmp/ci_about_version.pdf
           test -s /tmp/ci_profile/prefs.js
           test -s /tmp/ci_profile/sessionstore.json
           test -s /tmp/ci_profile/places.json
           test -s /tmp/ci_profile/cookies.json
+          test -s /tmp/ci_profile/permissions.json
           test -f /tmp/ci_profile/SiteSecurityServiceState.txt
           ./build-release/src/headless/firefox-headless \
             --url "data:text/plain,FirefoxCppDownloadCheck" \
             --download /tmp/ci_dl.txt
           grep -q "FirefoxCppDownloadCheck" /tmp/ci_dl.txt
           python3 -c "d=open('/tmp/ci_about_version.png','rb').read(8); assert d[:4]==b'\x89PNG', d"
+          python3 -c "d=open('/tmp/ci_about_version.pdf','rb').read(); assert d.startswith(b'%PDF-1.4') and b'%%EOF' in d"
           ./build-release/src/browser/firefox-browser --headless --url about:home --screenshot /tmp/ci_home.png
           test -s /tmp/ci_home.png
 

@@ -261,16 +261,27 @@ bool PlacesDatabase::loadJson(std::string_view json) {
 // DownloadManager
 //-----------------------------------------------------------------------------
 
-DownloadItem DownloadManager::download(std::string_view rawUrl,
-                                       const std::string& targetPath,
-                                       network::http::HttpClient& client,
-                                       network::cookie::CookieService& cookies,
-                                       const TrackingProtection* tracking) {
+DownloadItem DownloadManager::download(
+    std::string_view rawUrl, const std::string& targetPath,
+    network::http::HttpClient& client,
+    network::cookie::CookieService& cookies,
+    const TrackingProtection* tracking,
+    const security::safebrowsing::UrlClassifierService* safeBrowsing) {
   DownloadItem item;
   item.id = mNextId++;
   item.url.assign(rawUrl);
   item.finalUrl = item.url;
   item.targetPath = targetPath;
+
+  if (safeBrowsing) {
+    auto sb = safeBrowsing->classify(rawUrl);
+    if (sb.matched) {
+      item.state = DownloadState::Cancelled;
+      item.error = "Blocked by Safe Browsing (" + sb.listName + ")";
+      mItems.push_back(item);
+      return item;
+    }
+  }
 
   if (tracking && tracking->shouldBlock(rawUrl)) {
     item.state = DownloadState::Cancelled;
@@ -438,6 +449,61 @@ PermissionState PermissionManager::get(std::string_view origin,
   return it != mPerms.end() ? it->second : PermissionState::Prompt;
 }
 
+std::string PermissionManager::toW3cStateString(PermissionState state) {
+  switch (state) {
+    case PermissionState::Allow: return "granted";
+    case PermissionState::Deny: return "denied";
+    case PermissionState::Prompt: return "prompt";
+  }
+  return "prompt";
+}
+
+std::string PermissionManager::saveJson() const {
+  js::Runtime rt;
+  js::JsObject* root = rt.newObject();
+  root->defineData("version", js::Value::Number(1));
+  std::vector<js::Value> items;
+  items.reserve(mPerms.size());
+  for (const auto& [k, st] : mPerms) {
+    auto sep = k.find('|');
+    if (sep == std::string::npos) continue;
+    js::JsObject* o = rt.newObject();
+    o->defineData("origin", js::Value::String(k.substr(0, sep)));
+    o->defineData("permission", js::Value::String(k.substr(sep + 1)));
+    o->defineData("state", js::Value::String(toW3cStateString(st)));
+    items.push_back(js::Value::Object(o));
+  }
+  root->defineData("permissions", js::Value::Object(rt.newArray(std::move(items))));
+  return js::JsonStringify(rt, js::Value::Object(root), 2);
+}
+
+bool PermissionManager::loadJson(std::string_view json) {
+  js::Runtime rt;
+  try {
+    js::Value rootVal = js::JsonParse(rt, json);
+    if (!rootVal.isObject() || !rootVal.objVal) return false;
+    js::Value arr = rootVal.objVal->get("permissions", &rt, rootVal.objVal);
+    if (!arr.isObject() || !arr.objVal || arr.objVal->kind() != js::ObjectKind::Array) {
+      return false;
+    }
+    mPerms.clear();
+    for (const auto& ev : arr.objVal->elements) {
+      if (!ev.isObject() || !ev.objVal) continue;
+      std::string origin = ev.objVal->get("origin", &rt, ev.objVal).toString();
+      std::string perm = ev.objVal->get("permission", &rt, ev.objVal).toString();
+      std::string stStr = ToLowerAscii(ev.objVal->get("state", &rt, ev.objVal).toString());
+      if (origin.empty() || perm.empty()) continue;
+      PermissionState st = PermissionState::Prompt;
+      if (stStr == "granted" || stStr == "allow") st = PermissionState::Allow;
+      else if (stStr == "denied" || stStr == "deny") st = PermissionState::Deny;
+      set(origin, perm, st);
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 //-----------------------------------------------------------------------------
 // BrowserTab
 //-----------------------------------------------------------------------------
@@ -467,15 +533,29 @@ void BrowserTab::setFetchHandler(js::FetchHandler handler) {
   }
 }
 
+void BrowserTab::setPermissionQueryHandler(js::PermissionQueryFn handler) {
+  mPermissionQueryHandler = std::move(handler);
+  if (mDomBridge) {
+    mDomBridge->setPermissionQueryHandler(mPermissionQueryHandler);
+  }
+}
+
 void BrowserTab::loadHtml(std::string_view html, std::string_view url,
                           const std::vector<std::string>& extraCss,
                           bool executeScripts,
                           const std::vector<std::string>& cspHeaders,
-                          const std::vector<std::string>& cspReportOnlyHeaders) {
+                          const std::vector<std::string>& cspReportOnlyHeaders,
+                          security::ReferrerPolicy headerReferrerPolicy) {
   auto doc = dom::ParseHtmlDocument(html, url);
   doc->externalStylesheets = extraCss;
   mWindow.consoleLogs.clear();
   mWindow.setDocument(std::move(doc));
+
+  // Инициализация Referrer-Policy (HTTP-заголовок, затем <meta name="referrer">, затем Firefox default)
+  mReferrerPolicy =
+      (headerReferrerPolicy != security::ReferrerPolicy::Empty)
+          ? headerReferrerPolicy
+          : security::ReferrerPolicy::StrictOriginWhenCrossOrigin;
 
   // Инициализация CSP Level 3 из HTTP-заголовков и <meta http-equiv="Content-Security-Policy">
   mCsp = security::csp::CspContext(security::Origin::fromUrl(url), std::string(url));
@@ -486,12 +566,21 @@ void BrowserTab::loadHtml(std::string_view html, std::string_view url,
       std::string content = meta->getAttribute("content");
       if (!content.empty()) mCsp.appendPolicyHeader(content, false);
     }
+    if (ToLowerAscii(meta->getAttribute("name")) == "referrer") {
+      auto mp = security::ParseReferrerPolicyToken(meta->getAttribute("content"), true);
+      if (mp != security::ReferrerPolicy::Empty) {
+        mReferrerPolicy = mp;
+      }
+    }
   }
 
   mJsRuntime = std::make_unique<js::Runtime>();
   mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
   if (mFetchHandler) {
     mDomBridge->setFetchHandler(mFetchHandler);
+  }
+  if (mPermissionQueryHandler) {
+    mDomBridge->setPermissionQueryHandler(mPermissionQueryHandler);
   }
   mDomBridge->setLayoutRectQuery([this](const dom::Element* el) -> std::optional<std::array<float, 4>> {
     if (!el) return std::nullopt;
@@ -567,6 +656,9 @@ js::EvalResult BrowserTab::evalJs(std::string_view code, bool rerender) {
     mJsRuntime = std::make_unique<js::Runtime>();
     mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
     if (mFetchHandler) mDomBridge->setFetchHandler(mFetchHandler);
+    if (mPermissionQueryHandler) {
+      mDomBridge->setPermissionQueryHandler(mPermissionQueryHandler);
+    }
     mDomBridge->setLayoutRectQuery([this](const dom::Element* el) -> std::optional<std::array<float, 4>> {
       if (!el) return std::nullopt;
       const auto* box = mPresShell.findBoxForElement(el);
@@ -745,6 +837,33 @@ bool BrowserTab::saveScreenshotPpm(const std::string& path) const {
   return webrender::swgl::SavePpm(mCompositor.frontBuffer(), path);
 }
 
+size_t BrowserTab::findInPageDetailed(std::string_view needle,
+                                      const FindOptions& opts) {
+  return mFinder.search(mWindow.document(), needle, opts, &mPresShell);
+}
+
+ReaderArticle BrowserTab::extractReaderArticle() const {
+  return ReaderModeExtractor::extract(mWindow.document());
+}
+
+webrender::pdf::PdfExportResult BrowserTab::exportPdfBytes(
+    const webrender::pdf::PdfPageOptions& opts) const {
+  webrender::ResourceStore res;
+  auto dl = mPresShell.buildDisplayList(res, {0.0f, 0.0f}, 1);
+  webrender::pdf::PdfPageOptions effective = opts;
+  if (effective.title.empty()) effective.title = title();
+  return webrender::pdf::ExportDisplayListToPdf(dl, res, effective);
+}
+
+bool BrowserTab::exportPdf(const std::string& path,
+                           const webrender::pdf::PdfPageOptions& opts) const {
+  webrender::ResourceStore res;
+  auto dl = mPresShell.buildDisplayList(res, {0.0f, 0.0f}, 1);
+  webrender::pdf::PdfPageOptions effective = opts;
+  if (effective.title.empty()) effective.title = title();
+  return webrender::pdf::ExportDisplayListToPdfFile(path, dl, res, effective);
+}
+
 //-----------------------------------------------------------------------------
 // BrowserEngine
 //-----------------------------------------------------------------------------
@@ -759,6 +878,8 @@ BrowserEngine::BrowserEngine(int viewportW, int viewportH)
   mPrefs["javascript.enabled"] = "true";
   mPrefs["network.http.http2.enabled"] = "true";
   mPrefs["network.http.http3.enabled"] = "true";
+  mPrefs["browser.safebrowsing.phishing.enabled"] = "true";
+  mPrefs["browser.safebrowsing.malware.enabled"] = "true";
 
   mPlaces.addBookmark("Firefox C++ Home", "about:home");
   mPlaces.addBookmark("Engine Version", "about:version");
@@ -771,6 +892,10 @@ BrowserTab* BrowserEngine::openTab(std::string_view initialUrl) {
   raw->setFetchHandler([this, raw](const js::FetchRequest& req) {
     return HandleJsFetch(*raw, req);
   });
+  raw->setPermissionQueryHandler(
+      [this](std::string_view origin, std::string_view perm) {
+        return PermissionManager::toW3cStateString(mPermissions.get(origin, perm));
+      });
   mTabs.push_back(std::move(tab));
   mActiveIdx = mTabs.size() - 1;
   if (!initialUrl.empty()) {
@@ -873,7 +998,8 @@ std::string BrowserEngine::LoadSniffedPayload(
     std::string_view hintMime, std::string_view charsetHint, bool jsEnabled,
     bool fetchSubresources, bool allowSniff,
     const std::vector<std::string>& cspHeaders,
-    const std::vector<std::string>& cspReportOnlyHeaders) {
+    const std::vector<std::string>& cspReportOnlyHeaders,
+    security::ReferrerPolicy headerReferrerPolicy) {
   std::string mime =
       (!allowSniff && !hintMime.empty())
           ? ToLowerAscii(hintMime)
@@ -936,7 +1062,7 @@ std::string BrowserEngine::LoadSniffedPayload(
     extraCss = FetchLinkedStylesheets(*preDoc, url, &preCsp);
   }
   tab.loadHtml(decodedText, url, extraCss, jsEnabled, cspHeaders,
-               cspReportOnlyHeaders);
+               cspReportOnlyHeaders, headerReferrerPolicy);
   if (fetchSubresources) {
     FetchAndDecodeImages(tab, url);
   }
@@ -1005,15 +1131,29 @@ js::FetchResponse BrowserEngine::HandleJsFetch(BrowserTab& tab,
     out.error = "Blocked by Tracking Protection";
     return out;
   }
+  if (auto sb = mSafeBrowsing.classify(fullUrl); sb.matched) {
+    mNetworkLog.push_back({req.method, fullUrl, 0, 0, false, true, 0.0});
+    out.error = "Blocked by Safe Browsing (" + sb.listName + ")";
+    return out;
+  }
 
-  // 2. Формируем реальный HTTP-запрос через Necko HttpClient (с CookieService)
+  // 2. Формируем реальный HTTP-запрос через Necko HttpClient (с CookieService и Referrer Policy)
   network::http::HttpClientRequest hreq;
   hreq.method = req.method.empty() ? "GET" : req.method;
   hreq.url = fullUrl;
   hreq.body = req.body;
   using HV = network::http::HttpHeaderArray::HeaderVariety;
+  bool hasManualReferer = false;
   for (const auto& [k, v] : req.headers) {
+    if (ToLowerAscii(k) == "referer") hasManualReferer = true;
     (void)hreq.headers.SetHeader(k, v, false, HV::eVarietyRequestOverride);
+  }
+  if (!hasManualReferer) {
+    std::string computedRef =
+        security::ComputeReferrer(baseUrl, fullUrl, tab.referrerPolicy());
+    if (!computedRef.empty()) {
+      (void)hreq.headers.SetHeader("Referer", computedRef, false, HV::eVarietyRequestOverride);
+    }
   }
   std::string host = ExtractHost(fullUrl);
   std::string path = ExtractPath(fullUrl);
@@ -1381,6 +1521,39 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
   if (hstsEnabled && url.rfind("http://", 0) == 0) {
     url = mHsts.upgradeUrlIfNeeded(url, NowEpochSec());
   }
+
+  // Safe Browsing v4 / URL Classifier (browser.safebrowsing.{phishing,malware}.enabled)
+  bool sbPhish = true;
+  bool sbMalware = true;
+  (void)mLibPref.TryGetBool("browser.safebrowsing.phishing.enabled", sbPhish);
+  (void)mLibPref.TryGetBool("browser.safebrowsing.malware.enabled", sbMalware);
+  {
+    auto sbMatch = mSafeBrowsing.classify(url);
+    bool shouldBlockThreat =
+        sbMatch.matched &&
+        ((sbMatch.list == security::safebrowsing::ThreatList::Phishing && sbPhish) ||
+         (sbMatch.list == security::safebrowsing::ThreatList::Malware && sbMalware) ||
+         (sbMatch.list == security::safebrowsing::ThreatList::UnwantedSoftware && sbMalware) ||
+         (sbMatch.list == security::safebrowsing::ThreatList::HarmfulApplication && sbMalware));
+    if (shouldBlockThreat) {
+      std::ostringstream warnHtml;
+      warnHtml << "<!doctype html><html><head><title>Deceptive Site Blocked — Firefox C++</title>"
+               << "<style>body{margin:0;padding:40px;background-color:#7c0000;color:#ffffff;}"
+               << ".box{background-color:#a4000f;padding:24px;border-radius:8px;max-width:720px;}"
+               << "</style></head><body><div class='box'><h1>Firefox Safe Browsing Blocked This Page</h1>"
+               << "<p>Threat list: " << dom::EscapeHtmlText(sbMatch.listName) << "</p>"
+               << "<p>Blocked URL: " << dom::EscapeHtmlText(url) << "</p>"
+               << "</div></body></html>";
+      tab->loadHtml(warnHtml.str(), "about:blocked", {}, false);
+      mNetworkLog.push_back({"GET", url, 0, 0, false, true, 0.0});
+      res.ok = false;
+      res.finalUrl = "about:blocked";
+      res.title = tab->title();
+      res.error = "Blocked by Safe Browsing (" + sbMatch.listName + "): " + url;
+      return res;
+    }
+  }
+
   if (isTrackingProtectionEnabled() && mTracking.shouldBlock(url)) {
     mNetworkLog.push_back({"GET", url, 0, 0, false, true, 0.0});
     res.ok = false;
@@ -1388,15 +1561,23 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     return res;
   }
 
+  std::string prevUrl = tab->url();
+  security::ReferrerPolicy prevRefPolicy = tab->referrerPolicy();
+
   auto t0 = std::chrono::steady_clock::now();
   std::string host = ExtractHost(url);
   std::string path = ExtractPath(url);
   bool isHttps = (url.rfind("https://", 0) == 0);
   int64_t nowSec = NowEpochSec();
 
-  // Проверяем свежий HTTP-кэш (RFC 9111)
+  // Проверяем свежий HTTP-кэш (RFC 9111) и вычисляем Referer по W3C Referrer Policy
   network::cache::HeaderList reqHeaderList;
   std::vector<std::pair<std::string, std::string>> extraHeaders;
+  std::string computedReferer = security::ComputeReferrer(prevUrl, url, prevRefPolicy);
+  if (!computedReferer.empty()) {
+    reqHeaderList.emplace_back("Referer", computedReferer);
+    extraHeaders.emplace_back("Referer", computedReferer);
+  }
   std::string cookieHdr =
       mCookies.GetCookieHeader(host, path, isHttps, true, true, nowSec);
   if (!cookieHdr.empty()) {
@@ -1441,10 +1622,11 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     return res;
   }
 
-  // Сохраняем Set-Cookie, извлекаем CSP-заголовки и собираем заголовки ответа для кэша
+  // Сохраняем Set-Cookie, извлекаем CSP, HSTS, Referrer-Policy и заголовки для кэша
   network::cache::HeaderList respHeaderList;
   std::vector<std::string> cspHeaders;
   std::vector<std::string> cspReportOnlyHeaders;
+  security::ReferrerPolicy respRefPolicy = security::ReferrerPolicy::Empty;
   for (const auto& entry : httpResp.headers.Entries()) {
     std::string hName = entry.header.str();
     std::string hLow = ToLowerAscii(hName);
@@ -1453,6 +1635,11 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
       cspHeaders.push_back(entry.value);
     } else if (hLow == "content-security-policy-report-only") {
       cspReportOnlyHeaders.push_back(entry.value);
+    } else if (hLow == "referrer-policy") {
+      auto parsedPolicy = security::ParseReferrerPolicyHeader(entry.value);
+      if (parsedPolicy != security::ReferrerPolicy::Empty) {
+        respRefPolicy = parsedPolicy;
+      }
     } else if (hLow == "strict-transport-security" && isHttps) {
       mHsts.processHeader(host, entry.value, nowSec);
     } else if (hLow == "set-cookie") {
@@ -1489,7 +1676,7 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
 
   res.mimeType = LoadSniffedPayload(*tab, httpResp.body, url, hintMime,
                                     charsetHint, jsEnabled, true, allowSniff,
-                                    cspHeaders, cspReportOnlyHeaders);
+                                    cspHeaders, cspReportOnlyHeaders, respRefPolicy);
   NotifyDocumentLoaded(*tab);
   tab->window().history.pushState(url, tab->title(), "");
   mPlaces.recordVisit(url, tab->title(), nowSec, true);
@@ -1588,7 +1775,14 @@ bool BrowserEngine::loadProfile(const std::string& profileDir) {
     mHsts.deserializeState(hstsState, NowEpochSec());
     loadedAny = true;
   }
-  // 5. Восстановление открытых вкладок (sessionstore.json)
+  // 5. Разрешения сайтов (permissions.json)
+  std::string permsJson;
+  if (platform::ReadFileToString(platform::JoinPath(profileDir, "permissions.json"),
+                                 permsJson) &&
+      mPermissions.loadJson(permsJson)) {
+    loadedAny = true;
+  }
+  // 6. Восстановление открытых вкладок (sessionstore.json)
   std::string sessionJson;
   if (platform::ReadFileToString(platform::JoinPath(profileDir, "sessionstore.json"),
                                  sessionJson) &&
@@ -1624,6 +1818,10 @@ bool BrowserEngine::saveProfile(const std::string& profileDir) const {
           mHsts.serializeState(NowEpochSec()))) {
     ok = false;
   }
+  if (!platform::WriteFileAtomic(platform::JoinPath(profileDir, "permissions.json"),
+                                 mPermissions.saveJson())) {
+    ok = false;
+  }
   return ok;
 }
 
@@ -1631,7 +1829,7 @@ DownloadItem BrowserEngine::downloadUrl(std::string_view url,
                                         const std::string& targetPath) {
   auto item = mDownloads.download(
       url, targetPath, mHttpClient, mCookies,
-      isTrackingProtectionEnabled() ? &mTracking : nullptr);
+      isTrackingProtectionEnabled() ? &mTracking : nullptr, &mSafeBrowsing);
   mNetworkLog.push_back({"GET", item.finalUrl, item.httpStatus, item.bytesReceived,
                          false, item.state == DownloadState::Cancelled, 0.0});
   return item;

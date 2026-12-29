@@ -153,6 +153,8 @@ constexpr PropMeta kPropTable[] = {
     {PropertyId::user_select, "user-select", "auto", false, false},
     {PropertyId::list_style_type, "list-style-type", "disc", true, false},
     {PropertyId::content, "content", "normal", false, false},
+    {PropertyId::counter_reset, "counter-reset", "none", false, false},
+    {PropertyId::counter_increment, "counter-increment", "none", false, false},
     {PropertyId::vertical_align, "vertical-align", "baseline", false, false},
     {PropertyId::table_layout, "table-layout", "auto", false, false},
     {PropertyId::border_collapse, "border-collapse", "separate", true, false},
@@ -1425,6 +1427,26 @@ void apply_property_to_computed(
         out.has_transform = true;
       }
     }
+    return;
+  }
+
+  // Сгенерированный контент (::before / ::after) и CSS Counters
+  if (name == "content") {
+    if (lv == "none" || lv == "normal" || val.empty()) {
+      out.has_content = false;
+      out.content.clear();
+    } else {
+      out.has_content = true;
+      out.content = val;
+    }
+    return;
+  }
+  if (name == "counter-reset") {
+    out.counter_reset = (lv == "none") ? "" : val;
+    return;
+  }
+  if (name == "counter-increment") {
+    out.counter_increment = (lv == "none") ? "" : val;
     return;
   }
 }

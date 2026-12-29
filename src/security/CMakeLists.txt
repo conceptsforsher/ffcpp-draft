@@ -5,6 +5,9 @@ add_library(security STATIC
     csp.cpp
     cors_sri.cpp
     site_security.cpp
+    url_classifier.cpp
+    referrer_policy.cpp
+    cert_verifier.cpp
 )
 
 target_include_directories(security PUBLIC

@@ -147,8 +147,10 @@ class PresShell {
   }
 
  private:
-  std::unique_ptr<LayoutBox> BuildFrameTree(dom::Node& node,
-                                            const style::values::computed::ComputedValues& parentStyle);
+  std::unique_ptr<LayoutBox> BuildFrameTree(
+      dom::Node& node,
+      const style::values::computed::ComputedValues& parentStyle,
+      std::unordered_map<std::string, int32_t>& counters);
   void LayoutBlock(LayoutBox& box, float containingW, float containingH,
                    float originX, float originY);
   void LayoutFlex(LayoutBox& box, float containingW, float containingH,

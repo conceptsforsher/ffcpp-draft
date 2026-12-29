@@ -18,6 +18,7 @@
 
 #include "dom/dom.hpp"
 #include "js/vm.hpp"
+#include "media/web_audio.hpp"
 #include "storage/indexed_db.hpp"
 
 namespace js {
@@ -44,6 +45,8 @@ using LayoutRectQuery =
     std::function<std::optional<std::array<float, 4>>(const dom::Element*)>;
 using PngEncoderFn = std::function<std::vector<uint8_t>(
     int width, int height, const std::vector<uint8_t>& rgba)>;
+using PermissionQueryFn =
+    std::function<std::string(std::string_view origin, std::string_view permission)>;
 
 struct BlobRecord {
   std::string type;
@@ -69,6 +72,10 @@ class DomBridge {
   void setLayoutRectQuery(LayoutRectQuery query) { mLayoutRectQuery = std::move(query); }
   // Подключение PNG-кодера для HTMLCanvasElement.toDataURL().
   void setPngEncoder(PngEncoderFn encoder) { mPngEncoder = std::move(encoder); }
+  // Подключение проверки разрешений браузера для navigator.permissions / clipboard.
+  void setPermissionQueryHandler(PermissionQueryFn fn) {
+    mPermissionQuery = std::move(fn);
+  }
 
   // Получить или создать кэшированную JS-обёртку для DOM-узла (сохраняет ===).
   JsObject* wrapNode(dom::Node* node);
@@ -90,12 +97,17 @@ class DomBridge {
   JsObject* BuildHistoryObject(dom::History& history);
   JsObject* BuildStyleProxy(dom::Element* el);
   JsObject* BuildClassListProxy(dom::Element* el);
+  JsObject* BuildDatasetProxy(dom::Element* el);
+  std::shared_ptr<media::MediaPlaybackController> GetOrCreateMediaController(
+      dom::Element* el);
+  void LoadMediaSourceForElement(dom::Element* el);
 
   Runtime& mRt;
   dom::Window& mWindow;
   FetchHandler mFetchHandler;
   LayoutRectQuery mLayoutRectQuery;
   PngEncoderFn mPngEncoder;
+  PermissionQueryFn mPermissionQuery;
   std::unordered_map<dom::Node*, JsObject*> mNodeCache;
   std::shared_ptr<std::unordered_map<dom::Node*, std::unique_ptr<dom::Node>>>
       mDetachedPool;
@@ -106,6 +118,9 @@ class DomBridge {
       mCacheStorage;
   std::shared_ptr<std::vector<std::shared_ptr<ServiceWorkerRegistrationState>>>
       mServiceWorkers;
+  std::unordered_map<const dom::Element*, std::shared_ptr<media::MediaPlaybackController>>
+      mMediaControllers;
+  std::shared_ptr<std::string> mClipboardText;
   std::vector<std::function<void()>> mCleanupHooks;
 };
 

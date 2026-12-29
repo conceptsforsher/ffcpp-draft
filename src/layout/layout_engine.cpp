@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <sstream>
 
 #include "style/color/convert.hpp"
@@ -195,6 +196,187 @@ bool TryParseLinearGradient(std::string_view bgImage, const Rect& bounds,
   return out.stops.size() >= 2;
 }
 
+std::string FormatCounterValue(int32_t value, std::string_view styleName) {
+  std::string low(styleName);
+  for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if ((low == "upper-roman" || low == "lower-roman") && value > 0 && value < 4000) {
+    static const std::pair<int32_t, const char*> kRoman[] = {
+        {1000, "M"}, {900, "CM"}, {500, "D"}, {400, "CD"}, {100, "C"},
+        {90, "XC"},  {50, "L"},   {40, "XL"}, {10, "X"},   {9, "IX"},
+        {5, "V"},    {4, "IV"},   {1, "I"}};
+    std::string out;
+    int32_t rem = value;
+    for (const auto& [num, sym] : kRoman) {
+      while (rem >= num) {
+        out += sym;
+        rem -= num;
+      }
+    }
+    if (low == "lower-roman") {
+      for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+  }
+  if ((low == "upper-alpha" || low == "lower-alpha") && value > 0 && value <= 26) {
+    char base = (low == "upper-alpha") ? 'A' : 'a';
+    return std::string(1, static_cast<char>(base + (value - 1)));
+  }
+  return std::to_string(value);
+}
+
+void ApplyCounterDirectives(std::string_view expr, bool isReset,
+                            std::unordered_map<std::string, int32_t>& counters) {
+  if (expr.empty()) return;
+  std::vector<std::string> tokens;
+  size_t i = 0;
+  while (i < expr.size()) {
+    while (i < expr.size() && std::isspace(static_cast<unsigned char>(expr[i]))) ++i;
+    size_t start = i;
+    while (i < expr.size() && !std::isspace(static_cast<unsigned char>(expr[i]))) ++i;
+    if (i > start) tokens.emplace_back(expr.substr(start, i - start));
+  }
+  for (size_t idx = 0; idx < tokens.size(); ++idx) {
+    const std::string& name = tokens[idx];
+    if (name == "none") continue;
+    int32_t amount = isReset ? 0 : 1;
+    if (idx + 1 < tokens.size()) {
+      char* endp = nullptr;
+      long parsed = std::strtol(tokens[idx + 1].c_str(), &endp, 10);
+      if (endp && *endp == '\0') {
+        amount = static_cast<int32_t>(parsed);
+        ++idx;
+      }
+    }
+    if (isReset) {
+      counters[name] = amount;
+    } else {
+      int64_t sum = static_cast<int64_t>(counters[name]) + static_cast<int64_t>(amount);
+      counters[name] = static_cast<int32_t>(std::clamp<int64_t>(
+          sum, std::numeric_limits<int32_t>::min(),
+          std::numeric_limits<int32_t>::max()));
+    }
+  }
+}
+
+// Вычисление CSS-свойства content для ::before / ::after (строки, attr(), counter()).
+std::string ResolveCssContent(
+    std::string_view expr, const dom::Element& el,
+    const std::unordered_map<std::string, int32_t>& counters) {
+  std::string out;
+  size_t i = 0;
+  while (i < expr.size()) {
+    while (i < expr.size() && std::isspace(static_cast<unsigned char>(expr[i]))) ++i;
+    if (i >= expr.size()) break;
+
+    if (expr[i] == '"' || expr[i] == '\'') {
+      char quote = expr[i++];
+      while (i < expr.size() && expr[i] != quote) {
+        if (expr[i] == '\\' && i + 1 < expr.size()) {
+          ++i;
+          char esc = expr[i++];
+          if (esc == 'n' || esc == 'a' || esc == 'A') out.push_back('\n');
+          else out.push_back(esc);
+        } else {
+          out.push_back(expr[i++]);
+        }
+      }
+      if (i < expr.size() && expr[i] == quote) ++i;
+      continue;
+    }
+
+    size_t start = i;
+    while (i < expr.size() && !std::isspace(static_cast<unsigned char>(expr[i])) &&
+           expr[i] != '(' && expr[i] != '"' && expr[i] != '\'') {
+      ++i;
+    }
+    std::string ident(expr.substr(start, i - start));
+    for (char& c : ident) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    if (i < expr.size() && expr[i] == '(') {
+      ++i;
+      size_t argStart = i;
+      int depth = 1;
+      while (i < expr.size() && depth > 0) {
+        if (expr[i] == '(') ++depth;
+        else if (expr[i] == ')') --depth;
+        if (depth > 0) ++i;
+      }
+      std::string_view rawArg = expr.substr(argStart, i - argStart);
+      if (i < expr.size() && expr[i] == ')') ++i;
+
+      auto trimArg = [](std::string_view sv) {
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+        return sv;
+      };
+
+      if (ident == "attr") {
+        std::string_view attrName = trimArg(rawArg);
+        if (!attrName.empty()) out += el.getAttribute(attrName);
+      } else if (ident == "counter") {
+        size_t comma = rawArg.find(',');
+        std::string cname(trimArg(comma == std::string_view::npos
+                                      ? rawArg
+                                      : rawArg.substr(0, comma)));
+        std::string_view cstyle = (comma == std::string_view::npos)
+                                      ? std::string_view("decimal")
+                                      : trimArg(rawArg.substr(comma + 1));
+        int32_t val = 0;
+        if (auto it = counters.find(cname); it != counters.end()) val = it->second;
+        out += FormatCounterValue(val, cstyle);
+      }
+    } else if (ident == "open-quote") {
+      out += "\"";
+    } else if (ident == "close-quote") {
+      out += "\"";
+    }
+  }
+  return out;
+}
+
+std::unique_ptr<LayoutBox> BuildPseudoElementBox(
+    const style::values::computed::ComputedValues& pstyle,
+    const dom::Element& originatingEl,
+    const std::unordered_map<std::string, int32_t>& counters) {
+  if (!pstyle.has_content || pstyle.display == Display::None) return nullptr;
+  std::string generated = ResolveCssContent(pstyle.content, originatingEl, counters);
+
+  auto box = std::make_unique<LayoutBox>();
+  box->node = nullptr;
+  box->style = pstyle;
+  switch (pstyle.display) {
+    case Display::Block:
+      box->kind = BoxKind::Block;
+      break;
+    case Display::InlineBlock:
+      box->kind = BoxKind::InlineBlock;
+      break;
+    case Display::Flex:
+    case Display::InlineFlex:
+      box->kind = BoxKind::Flex;
+      break;
+    case Display::Grid:
+    case Display::InlineGrid:
+      box->kind = BoxKind::Grid;
+      break;
+    default:
+      box->kind = BoxKind::Inline;
+      break;
+  }
+  FillBoxEdges(*box);
+
+  if (!generated.empty()) {
+    auto textBox = std::make_unique<LayoutBox>();
+    textBox->kind = BoxKind::Text;
+    textBox->node = nullptr;
+    textBox->style = pstyle;
+    textBox->style.position = Position::Static;
+    textBox->rawText = std::move(generated);
+    box->children.push_back(std::move(textBox));
+  }
+  return box;
+}
+
 }  // namespace
 
 //-----------------------------------------------------------------------------
@@ -202,7 +384,8 @@ bool TryParseLinearGradient(std::string_view bgImage, const Rect& bounds,
 //-----------------------------------------------------------------------------
 
 std::unique_ptr<LayoutBox> PresShell::BuildFrameTree(
-    dom::Node& node, const style::values::computed::ComputedValues& parentStyle) {
+    dom::Node& node, const style::values::computed::ComputedValues& parentStyle,
+    std::unordered_map<std::string, int32_t>& counters) {
   if (node.nodeType() == dom::NodeType::Text) {
     const auto& txt = static_cast<const dom::Text&>(node);
     std::string collapsed = CollapseWhitespace(txt.data(), parentStyle.white_space);
@@ -302,9 +485,52 @@ std::unique_ptr<LayoutBox> PresShell::BuildFrameTree(
     }
   }
 
+  // Применяем CSS-счётчики (counter-reset и counter-increment) на элементе
+  if (!el.computedStyle.counter_reset.empty()) {
+    ApplyCounterDirectives(el.computedStyle.counter_reset, true, counters);
+  }
+  if (!el.computedStyle.counter_increment.empty()) {
+    ApplyCounterDirectives(el.computedStyle.counter_increment, false, counters);
+  }
+
+  // Сгенерированный псевдоэлемент ::before вставляется первым дочерним фреймом
+  if (el.beforeStyle.has_value()) {
+    auto beforeCounters = counters;
+    if (!el.beforeStyle->counter_reset.empty()) {
+      ApplyCounterDirectives(el.beforeStyle->counter_reset, true, beforeCounters);
+    }
+    if (!el.beforeStyle->counter_increment.empty()) {
+      ApplyCounterDirectives(el.beforeStyle->counter_increment, false, counters);
+      beforeCounters = counters;
+    }
+    if (auto beforeBox = BuildPseudoElementBox(*el.beforeStyle, el, beforeCounters)) {
+      box->children.push_back(std::move(beforeBox));
+    }
+  }
+
+  // Для дочерних узлов сохраняем область видимости сброшенных счётчиков
+  auto childCounters = counters;
   for (const auto& ch : el.childNodes()) {
-    auto childBox = BuildFrameTree(*ch, box->style);
+    auto childBox = BuildFrameTree(*ch, box->style, childCounters);
     if (childBox) box->children.push_back(std::move(childBox));
+  }
+  // Распространяем инкременты счётчиков, не сброшенных внутри этого элемента
+  for (const auto& [k, v] : childCounters) {
+    if (el.computedStyle.counter_reset.find(k) == std::string::npos) {
+      counters[k] = v;
+    }
+  }
+
+  // Сгенерированный псевдоэлемент ::after вставляется последним дочерним фреймом
+  if (el.afterStyle.has_value()) {
+    auto afterCounters = counters;
+    if (!el.afterStyle->counter_increment.empty()) {
+      ApplyCounterDirectives(el.afterStyle->counter_increment, false, counters);
+      afterCounters = counters;
+    }
+    if (auto afterBox = BuildPseudoElementBox(*el.afterStyle, el, afterCounters)) {
+      box->children.push_back(std::move(afterBox));
+    }
   }
 
   return box;
@@ -1208,7 +1434,8 @@ void PresShell::reflow(dom::Document& doc, float viewportWidth,
     return;
   }
 
-  mRoot = BuildFrameTree(*rootEl, rootEl->computedStyle);
+  std::unordered_map<std::string, int32_t> counters;
+  mRoot = BuildFrameTree(*rootEl, rootEl->computedStyle, counters);
   if (!mRoot) return;
 
   LayoutBlock(*mRoot, mViewportW, mViewportH, 0.0f, 0.0f);

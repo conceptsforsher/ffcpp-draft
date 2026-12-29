@@ -450,6 +450,8 @@ class Element : public Node {
 
   // Вычисленные стили Stylo (заполняются при Document::computeStyles)
   style::values::computed::ComputedValues computedStyle;
+  std::optional<style::values::computed::ComputedValues> beforeStyle;
+  std::optional<style::values::computed::ComputedValues> afterStyle;
 
   // Значение формы (<input>/<textarea>), Canvas 2D (<canvas>) и декодированный растр (<img>)
   std::string inputValue;

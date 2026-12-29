@@ -3,6 +3,7 @@
 add_library(chrome STATIC
     chrome.cpp
     fission_content_process.cpp
+    reader_and_find.cpp
 )
 
 target_include_directories(chrome

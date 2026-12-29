@@ -107,3 +107,11 @@ add_test(NAME web_platform_workers_security_test COMMAND web_platform_workers_se
 add_executable(stress_fuzz_safety_test stress_fuzz_safety_test.cpp)
 target_link_libraries(stress_fuzz_safety_test PRIVATE chrome devtools extensions wasm media storage)
 add_test(NAME stress_fuzz_safety_test COMMAND stress_fuzz_safety_test)
+
+add_executable(dom_layout_modern_test dom_layout_modern_test.cpp)
+target_link_libraries(dom_layout_modern_test PRIVATE chrome media)
+add_test(NAME dom_layout_modern_test COMMAND dom_layout_modern_test)
+
+add_executable(security_privacy_parity_test security_privacy_parity_test.cpp)
+target_link_libraries(security_privacy_parity_test PRIVATE chrome security)
+add_test(NAME security_privacy_parity_test COMMAND security_privacy_parity_test)

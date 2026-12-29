@@ -1240,7 +1240,10 @@ void Document::computeStyles(style::Stylist& stylist, bool loadDocumentStyles) {
   stylist.style_tree(*mirror);
 
   for (auto& [domEl, gNode] : map) {
-    const_cast<Element*>(domEl)->computedStyle = gNode->computed_style_;
+    auto* el = const_cast<Element*>(domEl);
+    el->computedStyle = gNode->computed_style_;
+    el->beforeStyle = stylist.compute_pseudo_style(*gNode, "before", el->computedStyle);
+    el->afterStyle = stylist.compute_pseudo_style(*gNode, "after", el->computedStyle);
   }
 }
 

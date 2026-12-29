@@ -6,7 +6,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <limits>
 
+#include "dom/html_parser.hpp"
+#include "media/wav_codec.hpp"
+#include "network/url/standard_url.hpp"
 #include "security/webcrypto.hpp"
 
 namespace js {
@@ -47,7 +52,8 @@ DomBridge::DomBridge(Runtime& rt, dom::Window& window)
       mCacheStorage(std::make_shared<std::unordered_map<
                         std::string, std::unordered_map<std::string, FetchResponse>>>()),
       mServiceWorkers(std::make_shared<
-                      std::vector<std::shared_ptr<ServiceWorkerRegistrationState>>>()) {
+                      std::vector<std::shared_ptr<ServiceWorkerRegistrationState>>>()),
+      mClipboardText(std::make_shared<std::string>()) {
   InstallWindowBindings();
 }
 
@@ -241,6 +247,18 @@ JsObject* DomBridge::BuildDocumentObject() {
     (*detachedPool)[raw] = std::move(txt);
     return Value::Object(wrapNode(raw));
   });
+  defDocFn("createDocumentFragment", [this, detachedPool](Runtime&, Value, const std::vector<Value>&) {
+    auto frag = mWindow.document().createDocumentFragment();
+    dom::Node* raw = frag.get();
+    (*detachedPool)[raw] = std::move(frag);
+    return Value::Object(wrapNode(raw));
+  });
+  defDocFn("createComment", [this, detachedPool](Runtime&, Value, const std::vector<Value>& a) {
+    auto cmt = mWindow.document().createComment(a.empty() ? "" : a[0].toString());
+    dom::Node* raw = cmt.get();
+    (*detachedPool)[raw] = std::move(cmt);
+    return Value::Object(wrapNode(raw));
+  });
 
   // Сохраняем detachedPool в свойстве документа (через замыкание метода __takeDetached)
   docObj->defineData("__takeDetached", Value::Object(mRt.newNativeFunction(
@@ -361,6 +379,70 @@ JsObject* DomBridge::BuildClassListProxy(dom::Element* el) {
         return Value::Bool(!a.empty() && el->classList().contains(a[0].toString()));
       })));
   return obj;
+}
+
+JsObject* DomBridge::BuildDatasetProxy(dom::Element* el) {
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostTag = "DOMStringMap";
+  obj->hostGetter = [el](Runtime&, const std::string& key) -> std::optional<Value> {
+    std::string attrName = "data-" + CamelToKebab(key);
+    if (!el->hasAttribute(attrName)) return Value::Undefined();
+    return Value::String(el->getAttribute(attrName));
+  };
+  obj->hostSetter = [el](Runtime&, const std::string& key, const Value& v) -> bool {
+    std::string attrName = "data-" + CamelToKebab(key);
+    el->setAttribute(attrName, v.toString());
+    return true;
+  };
+  return obj;
+}
+
+std::shared_ptr<media::MediaPlaybackController> DomBridge::GetOrCreateMediaController(
+    dom::Element* el) {
+  auto it = mMediaControllers.find(el);
+  if (it != mMediaControllers.end()) return it->second;
+  auto ctrl = std::make_shared<media::MediaPlaybackController>();
+  mMediaControllers[el] = ctrl;
+  return ctrl;
+}
+
+void DomBridge::LoadMediaSourceForElement(dom::Element* el) {
+  if (!el) return;
+  auto ctrl = GetOrCreateMediaController(el);
+  std::string src = el->getAttribute("src");
+  if (src.empty()) return;
+
+  std::vector<uint8_t> rawBytes;
+  if (src.rfind("data:", 0) == 0) {
+    network::url::DataUrlResult parsed;
+    if (network::url::ParseDataUrl(src, parsed)) {
+      rawBytes = std::move(parsed.payload);
+    }
+  } else if (src.rfind("blob:", 0) == 0) {
+    if (auto bit = mBlobRegistry->find(src); bit != mBlobRegistry->end()) {
+      rawBytes = bit->second.bytes;
+    }
+  } else if (mFetchHandler) {
+    FetchRequest req;
+    req.url = src;
+    req.method = "GET";
+    auto resp = mFetchHandler(req);
+    if (resp.ok) {
+      rawBytes.assign(resp.body.begin(), resp.body.end());
+    }
+  }
+
+  if (!rawBytes.empty()) {
+    if (auto decoded = media::DecodeWav(rawBytes)) {
+      double dur = decoded->durationSeconds();
+      ctrl->setDuration(dur);
+      ctrl->appendMediaSegment(0.0, dur, rawBytes.size());
+      dom::Event metaEv("loadedmetadata", false, false);
+      el->dispatchEvent(metaEv);
+      dom::Event canPlayEv("canplay", false, false);
+      el->dispatchEvent(canPlayEv);
+    }
+  }
 }
 
 JsObject* DomBridge::wrapCanvas2D(dom::Canvas2DContext* ctx) {
@@ -577,11 +659,35 @@ JsObject* DomBridge::wrapNode(dom::Node* node) {
 
   auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
   obj->hostPtr = node;
-  obj->hostTag = (node->nodeType() == dom::NodeType::Text) ? "Text" : "Node";
-  obj->hostGetter = [node](Runtime&, const std::string& key) -> std::optional<Value> {
+  if (node->nodeType() == dom::NodeType::Text) {
+    obj->hostTag = "Text";
+  } else if (node->nodeType() == dom::NodeType::DocumentFragment) {
+    obj->hostTag = "DocumentFragment";
+  } else {
+    obj->hostTag = "Node";
+  }
+  obj->hostGetter = [this, node](Runtime& rt, const std::string& key) -> std::optional<Value> {
     if (key == "nodeType") return Value::Number(static_cast<double>(node->nodeType()));
     if (key == "nodeName") return Value::String(node->nodeName());
     if (key == "textContent" || key == "data") return Value::String(node->textContent());
+    if (key == "parentNode") return Value::Object(wrapNode(node->parentNode()));
+    if (key == "firstChild") return Value::Object(wrapNode(node->firstChild()));
+    if (key == "lastChild") return Value::Object(wrapNode(node->lastChild()));
+    if (key == "childElementCount") return Value::Number(static_cast<double>(node->childElementCount()));
+    if (key == "childNodes") {
+      std::vector<Value> kids;
+      for (const auto& ch : node->childNodes()) kids.push_back(Value::Object(wrapNode(ch.get())));
+      return Value::Object(rt.newArray(std::move(kids)));
+    }
+    if (key == "children") {
+      std::vector<Value> kids;
+      for (const auto& ch : node->childNodes()) {
+        if (ch->nodeType() == dom::NodeType::Element) {
+          kids.push_back(Value::Object(wrapElement(static_cast<dom::Element*>(ch.get()))));
+        }
+      }
+      return Value::Object(rt.newArray(std::move(kids)));
+    }
     return std::nullopt;
   };
   obj->hostSetter = [node](Runtime&, const std::string& key, const Value& v) -> bool {
@@ -591,6 +697,56 @@ JsObject* DomBridge::wrapNode(dom::Node* node) {
     }
     return false;
   };
+  if (node->nodeType() == dom::NodeType::DocumentFragment) {
+    auto takeOwned = [this](dom::Node* child) -> std::unique_ptr<dom::Node> {
+      if (!child) return nullptr;
+      if (mDetachedPool) {
+        auto it = mDetachedPool->find(child);
+        if (it != mDetachedPool->end()) {
+          auto owned = std::move(it->second);
+          mDetachedPool->erase(it);
+          return owned;
+        }
+      }
+      if (child->parentNode()) return child->parentNode()->removeChild(child);
+      return nullptr;
+    };
+    obj->defineData("appendChild", Value::Object(mRt.newNativeFunction(
+        "appendChild", [node, takeOwned](Runtime&, Value, const std::vector<Value>& a) {
+          if (a.empty()) return Value::Null();
+          dom::Node* child = UnwrapNode(a[0]);
+          if (!child) return Value::Null();
+          if (child->nodeType() == dom::NodeType::DocumentFragment) {
+            while (child->firstChild()) {
+              node->appendChild(child->removeChild(child->firstChild()));
+            }
+            return a[0];
+          }
+          if (auto owned = takeOwned(child)) node->appendChild(std::move(owned));
+          return a[0];
+        })));
+    obj->defineData("querySelector", Value::Object(mRt.newNativeFunction(
+        "querySelector", [this, node](Runtime&, Value, const std::vector<Value>& a) {
+          if (a.empty()) return Value::Null();
+          std::string sel = a[0].toString();
+          for (const auto& ch : node->childNodes()) {
+            if (ch->nodeType() == dom::NodeType::Element) {
+              auto* e = static_cast<dom::Element*>(ch.get());
+              if (e->matches(sel)) return Value::Object(wrapElement(e));
+              if (auto* sub = e->querySelector(sel)) return Value::Object(wrapElement(sub));
+            }
+          }
+          return Value::Null();
+        })));
+  }
+  obj->defineData("cloneNode", Value::Object(mRt.newNativeFunction(
+      "cloneNode", [this, node](Runtime&, Value, const std::vector<Value>& a) {
+        bool deep = !a.empty() && a[0].toBoolean();
+        auto cloned = node->cloneNode(deep);
+        dom::Node* raw = cloned.get();
+        if (mDetachedPool) (*mDetachedPool)[raw] = std::move(cloned);
+        return Value::Object(wrapNode(raw));
+      })));
   mNodeCache[node] = obj;
   return obj;
 }
@@ -605,8 +761,10 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
   obj->hostTag = "Element";
   JsObject* styleProxy = BuildStyleProxy(el);
   JsObject* classListProxy = BuildClassListProxy(el);
+  JsObject* datasetProxy = BuildDatasetProxy(el);
+  bool isMediaEl = (el->localName() == "audio" || el->localName() == "video");
 
-  obj->hostGetter = [this, el, styleProxy, classListProxy](
+  obj->hostGetter = [this, el, styleProxy, classListProxy, datasetProxy, isMediaEl](
                         Runtime& rt, const std::string& key) -> std::optional<Value> {
     if (key == "tagName" || key == "nodeName") return Value::String(el->tagName());
     if (key == "localName") return Value::String(el->localName());
@@ -620,12 +778,25 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
     if (key == "checked") return Value::Bool(el->checked);
     if (key == "style") return Value::Object(styleProxy);
     if (key == "classList") return Value::Object(classListProxy);
+    if (key == "dataset") return Value::Object(datasetProxy);
+    if (key == "parentNode") return Value::Object(wrapNode(el->parentNode()));
     if (key == "parentElement") return Value::Object(wrapElement(el->parentElement()));
+    if (key == "firstChild") return Value::Object(wrapNode(el->firstChild()));
+    if (key == "lastChild") return Value::Object(wrapNode(el->lastChild()));
     if (key == "firstElementChild") return Value::Object(wrapElement(el->firstElementChild()));
     if (key == "lastElementChild") return Value::Object(wrapElement(el->lastElementChild()));
+    if (key == "nextSibling") return Value::Object(wrapNode(el->nextSibling()));
+    if (key == "previousSibling") return Value::Object(wrapNode(el->previousSibling()));
     if (key == "nextElementSibling") return Value::Object(wrapElement(el->nextElementSibling()));
     if (key == "previousElementSibling") return Value::Object(wrapElement(el->previousElementSibling()));
     if (key == "childElementCount") return Value::Number(static_cast<double>(el->childElementCount()));
+    if (key == "childNodes") {
+      std::vector<Value> kids;
+      for (const auto& ch : el->childNodes()) {
+        kids.push_back(Value::Object(wrapNode(ch.get())));
+      }
+      return Value::Object(rt.newArray(std::move(kids)));
+    }
     if (key == "children") {
       std::vector<Value> kids;
       for (const auto& ch : el->childNodes()) {
@@ -635,15 +806,64 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
       }
       return Value::Object(rt.newArray(std::move(kids)));
     }
+    // CSSOM View геометрические метрики (из живого PresShell)
+    if (key == "offsetLeft" || key == "offsetTop" || key == "offsetWidth" ||
+        key == "offsetHeight" || key == "clientWidth" || key == "clientHeight" ||
+        key == "scrollWidth" || key == "scrollHeight") {
+      float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+      if (mLayoutRectQuery) {
+        if (auto r = mLayoutRectQuery(el)) {
+          x = (*r)[0]; y = (*r)[1]; w = (*r)[2]; h = (*r)[3];
+        }
+      }
+      if (key == "offsetLeft") return Value::Number(std::round(x));
+      if (key == "offsetTop") return Value::Number(std::round(y));
+      if (key == "offsetWidth" || key == "clientWidth" || key == "scrollWidth") {
+        return Value::Number(std::round(w));
+      }
+      return Value::Number(std::round(h));
+    }
+    if (isMediaEl) {
+      auto ctrl = GetOrCreateMediaController(el);
+      if (key == "src") return Value::String(el->getAttribute("src"));
+      if (key == "paused") return Value::Bool(ctrl->paused());
+      if (key == "ended") return Value::Bool(ctrl->ended());
+      if (key == "currentTime") return Value::Number(ctrl->currentTime());
+      if (key == "duration") {
+        double d = ctrl->duration();
+        return Value::Number(d > 0.0 ? d : std::numeric_limits<double>::quiet_NaN());
+      }
+      if (key == "volume") return Value::Number(ctrl->volume);
+      if (key == "muted") return Value::Bool(ctrl->muted);
+      if (key == "loop") return Value::Bool(ctrl->loop);
+      if (key == "playbackRate") return Value::Number(ctrl->playbackRate);
+      if (key == "readyState") return Value::Number(static_cast<double>(ctrl->readyState()));
+    }
     return std::nullopt;
   };
-  obj->hostSetter = [el](Runtime&, const std::string& key, const Value& v) -> bool {
+  obj->hostSetter = [this, el, isMediaEl](Runtime&, const std::string& key, const Value& v) -> bool {
     if (key == "id") { el->setId(v.toString()); return true; }
     if (key == "className") { el->setClassName(v.toString()); return true; }
     if (key == "textContent") { el->setTextContent(v.toString()); return true; }
     if (key == "innerHTML") { el->setInnerHTML(v.toString()); return true; }
     if (key == "value") { el->inputValue = v.toString(); return true; }
     if (key == "checked") { el->checked = v.toBoolean(); return true; }
+    if (isMediaEl) {
+      auto ctrl = GetOrCreateMediaController(el);
+      if (key == "src") {
+        el->setAttribute("src", v.toString());
+        LoadMediaSourceForElement(el);
+        return true;
+      }
+      if (key == "currentTime") { ctrl->seek(v.toNumber()); return true; }
+      if (key == "volume") {
+        ctrl->volume = static_cast<float>(std::clamp(v.toNumber(), 0.0, 1.0));
+        return true;
+      }
+      if (key == "muted") { ctrl->muted = v.toBoolean(); return true; }
+      if (key == "loop") { ctrl->loop = v.toBoolean(); return true; }
+      if (key == "playbackRate") { ctrl->playbackRate = std::max(0.1, v.toNumber()); return true; }
+    }
     return false;
   };
 
@@ -686,23 +906,67 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
     }
     return Value::Object(rt.newArray(std::move(out)));
   });
-  defElFn("appendChild", [this, el](Runtime&, Value, const std::vector<Value>& a) {
-    if (a.empty()) return Value::Null();
-    dom::Node* child = UnwrapNode(a[0]);
-    if (!child) return Value::Null();
-    std::unique_ptr<dom::Node> owned;
+  auto takeNodeOwned = [this](dom::Node* child) -> std::unique_ptr<dom::Node> {
+    if (!child) return nullptr;
     if (mDetachedPool) {
       auto it = mDetachedPool->find(child);
       if (it != mDetachedPool->end()) {
-        owned = std::move(it->second);
+        auto owned = std::move(it->second);
         mDetachedPool->erase(it);
+        return owned;
       }
     }
-    if (!owned && child->parentNode()) {
-      owned = child->parentNode()->removeChild(child);
+    if (child->parentNode()) {
+      return child->parentNode()->removeChild(child);
     }
-    if (owned) el->appendChild(std::move(owned));
+    return nullptr;
+  };
+
+  defElFn("appendChild", [el, takeNodeOwned](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Null();
+    dom::Node* child = UnwrapNode(a[0]);
+    if (!child) return Value::Null();
+    if (child->nodeType() == dom::NodeType::DocumentFragment) {
+      while (child->firstChild()) {
+        el->appendChild(child->removeChild(child->firstChild()));
+      }
+      return a[0];
+    }
+    if (auto owned = takeNodeOwned(child)) el->appendChild(std::move(owned));
     return a[0];
+  });
+  defElFn("insertBefore", [el, takeNodeOwned](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Null();
+    dom::Node* child = UnwrapNode(a[0]);
+    if (!child) return Value::Null();
+    dom::Node* ref = (a.size() >= 2 && !a[1].isNullish()) ? UnwrapNode(a[1]) : nullptr;
+    if (child->nodeType() == dom::NodeType::DocumentFragment) {
+      while (child->firstChild()) {
+        el->insertBefore(child->removeChild(child->firstChild()), ref);
+      }
+      return a[0];
+    }
+    if (auto owned = takeNodeOwned(child)) el->insertBefore(std::move(owned), ref);
+    return a[0];
+  });
+  defElFn("replaceChild", [this, el, takeNodeOwned](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.size() < 2) return Value::Null();
+    dom::Node* newNode = UnwrapNode(a[0]);
+    dom::Node* oldNode = UnwrapNode(a[1]);
+    if (!newNode || !oldNode) return Value::Null();
+    if (newNode->nodeType() == dom::NodeType::DocumentFragment) {
+      while (newNode->firstChild()) {
+        el->insertBefore(newNode->removeChild(newNode->firstChild()), oldNode);
+      }
+      auto removed = el->removeChild(oldNode);
+      if (removed && mDetachedPool) (*mDetachedPool)[removed.get()] = std::move(removed);
+      return a[1];
+    }
+    auto owned = takeNodeOwned(newNode);
+    if (!owned) return Value::Null();
+    auto removed = el->replaceChild(std::move(owned), oldNode);
+    if (removed && mDetachedPool) (*mDetachedPool)[removed.get()] = std::move(removed);
+    return a[1];
   });
   defElFn("removeChild", [this, el](Runtime&, Value, const std::vector<Value>& a) {
     if (a.empty()) return Value::Null();
@@ -714,6 +978,111 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
     }
     return a[0];
   });
+  defElFn("remove", [this, el](Runtime&, Value, const std::vector<Value>&) {
+    if (el->parentNode()) {
+      auto removed = el->parentNode()->removeChild(el);
+      if (removed && mDetachedPool) (*mDetachedPool)[removed.get()] = std::move(removed);
+    }
+    return Value::Undefined();
+  });
+  defElFn("cloneNode", [this, el](Runtime&, Value, const std::vector<Value>& a) {
+    bool deep = !a.empty() && a[0].toBoolean();
+    auto cloned = el->cloneNode(deep);
+    dom::Node* raw = cloned.get();
+    if (mDetachedPool) (*mDetachedPool)[raw] = std::move(cloned);
+    return Value::Object(wrapNode(raw));
+  });
+  defElFn("contains", [el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Bool(false);
+    dom::Node* other = UnwrapNode(a[0]);
+    return Value::Bool(other && el->contains(other));
+  });
+  defElFn("append", [this, el, takeNodeOwned](Runtime&, Value, const std::vector<Value>& a) {
+    for (const auto& arg : a) {
+      if (dom::Node* n = UnwrapNode(arg)) {
+        if (n->nodeType() == dom::NodeType::DocumentFragment) {
+          while (n->firstChild()) el->appendChild(n->removeChild(n->firstChild()));
+        } else if (auto owned = takeNodeOwned(n)) {
+          el->appendChild(std::move(owned));
+        }
+      } else {
+        el->appendChild(mWindow.document().createTextNode(arg.toString()));
+      }
+    }
+    return Value::Undefined();
+  });
+  defElFn("prepend", [this, el, takeNodeOwned](Runtime&, Value, const std::vector<Value>& a) {
+    dom::Node* ref = el->firstChild();
+    for (const auto& arg : a) {
+      if (dom::Node* n = UnwrapNode(arg)) {
+        if (n->nodeType() == dom::NodeType::DocumentFragment) {
+          while (n->firstChild()) el->insertBefore(n->removeChild(n->firstChild()), ref);
+        } else if (auto owned = takeNodeOwned(n)) {
+          el->insertBefore(std::move(owned), ref);
+        }
+      } else {
+        el->insertBefore(mWindow.document().createTextNode(arg.toString()), ref);
+      }
+    }
+    return Value::Undefined();
+  });
+  defElFn("insertAdjacentHTML", [this, el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.size() < 2) return Value::Undefined();
+    std::string pos = a[0].toString();
+    for (char& c : pos) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto nodes = dom::ParseHtmlFragment(a[1].toString(), &mWindow.document());
+    if (pos == "afterbegin") {
+      dom::Node* ref = el->firstChild();
+      for (auto& n : nodes) el->insertBefore(std::move(n), ref);
+    } else if (pos == "beforeend") {
+      for (auto& n : nodes) el->appendChild(std::move(n));
+    } else if (pos == "beforebegin" && el->parentNode()) {
+      for (auto& n : nodes) el->parentNode()->insertBefore(std::move(n), el);
+    } else if (pos == "afterend" && el->parentNode()) {
+      dom::Node* ref = el->nextSibling();
+      for (auto& n : nodes) el->parentNode()->insertBefore(std::move(n), ref);
+    }
+    return Value::Undefined();
+  });
+  if (isMediaEl) {
+    defElFn("load", [this, el](Runtime&, Value, const std::vector<Value>&) {
+      LoadMediaSourceForElement(el);
+      return Value::Undefined();
+    });
+    defElFn("play", [this, el](Runtime& rt, Value, const std::vector<Value>&) {
+      auto ctrl = GetOrCreateMediaController(el);
+      if (ctrl->duration() <= 0.0 && !el->getAttribute("src").empty()) {
+        LoadMediaSourceForElement(el);
+      }
+      ctrl->play();
+      dom::Event playEv("play", false, false);
+      el->dispatchEvent(playEv);
+      JsObject* p = rt.newPromise();
+      rt.resolvePromise(p, Value::Undefined());
+      return Value::Object(p);
+    });
+    defElFn("pause", [this, el](Runtime&, Value, const std::vector<Value>&) {
+      auto ctrl = GetOrCreateMediaController(el);
+      ctrl->pause();
+      dom::Event pauseEv("pause", false, false);
+      el->dispatchEvent(pauseEv);
+      return Value::Undefined();
+    });
+    defElFn("canPlayType", [](Runtime&, Value, const std::vector<Value>& a) {
+      if (a.empty()) return Value::String("");
+      std::string mime = a[0].toString();
+      for (char& c : mime) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (mime.find("audio/wav") != std::string::npos ||
+          mime.find("audio/x-wav") != std::string::npos ||
+          mime.find("audio/wave") != std::string::npos) {
+        return Value::String("probably");
+      }
+      if (mime.find("audio/") == 0 || mime.find("video/") == 0) {
+        return Value::String("maybe");
+      }
+      return Value::String("");
+    });
+  }
   defElFn("addEventListener", [this, el](Runtime&, Value, const std::vector<Value>& a) {
     if (a.size() < 2 || !a[1].isCallable()) return Value::Undefined();
     std::string type = a[0].toString();

@@ -150,6 +150,12 @@ struct ComputedValues {
   float animation_iteration_count{1.0f};  // < 0 означает infinite
   std::string animation_timing_function{"ease"};
 
+  // Сгенерированный контент псевдоэлементов (::before / ::after) и CSS Counters
+  std::string content;
+  bool has_content{false};
+  std::string counter_reset;
+  std::string counter_increment;
+
   // Пользовательские CSS-переменные (--*) и карта сырых вычисленных значений
   std::unordered_map<std::string, std::string> custom_properties;
   std::unordered_map<std::string, std::string> raw_computed;

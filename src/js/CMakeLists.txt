@@ -5,6 +5,7 @@ add_library(js STATIC
     frontend.cpp
     vm.cpp
     builtins.cpp
+    intl_and_modern_builtins.cpp
     dom_bridge.cpp
     web_apis.cpp
     web_workers_apis.cpp

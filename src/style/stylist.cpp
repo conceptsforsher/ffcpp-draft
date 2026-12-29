@@ -152,15 +152,23 @@ void Stylist::index_style_rule(
   }
 
   for (const auto& sel : rule.selectors()) {
-    // Пропускаем правила псевдоэлементов при основном матчинге элемента.
-    if (!sel.pseudoElement.empty()) continue;
-
     IndexedRule ir;
     ir.selector = sel;
     ir.block = &rule.declarations();
     ir.origin = origin;
     ir.layer_priority = lprio;
     ir.global_order = ++globalOrder;
+
+    // Правила псевдоэлементов ::before / ::after индексируем в отдельные корзины.
+    if (!sel.pseudoElement.empty()) {
+      std::string pe = ToLower(sel.pseudoElement);
+      if (pe == "before") {
+        mBeforeRules.push_back(std::move(ir));
+      } else if (pe == "after") {
+        mAfterRules.push_back(std::move(ir));
+      }
+      continue;
+    }
 
     // Регистрация в InvalidationMap.
     std::string idKey = selectors::rightmost_key_id(sel);
@@ -186,6 +194,8 @@ void Stylist::rebuild_cascade_data() {
   mClassMap.clear();
   mTagMap.clear();
   mUniversalRules.clear();
+  mBeforeRules.clear();
+  mAfterRules.clear();
   mInvalidationMap.clear();
 
   // Собираем глобальный порядок слоёв @layer по всем таблицам.
@@ -333,6 +343,89 @@ values::computed::ComputedValues Stylist::compute_style(
   if (out.border_bottom.use_current_color) out.border_bottom.color = out.color;
   if (out.border_left.use_current_color) out.border_left.color = out.color;
 
+  return out;
+}
+
+std::optional<values::computed::ComputedValues> Stylist::compute_pseudo_style(
+    const gecko::GeckoNode& node, std::string_view pseudo_name,
+    const values::computed::ComputedValues& originating_style) const {
+  if (!node.is_element()) return std::nullopt;
+  std::string pe = ToLower(pseudo_name);
+  const std::vector<IndexedRule>* bucket = nullptr;
+  if (pe == "before") bucket = &mBeforeRules;
+  else if (pe == "after") bucket = &mAfterRules;
+  else return std::nullopt;
+  if (bucket->empty()) return std::nullopt;
+
+  selectors::AncestorBloomFilter bloom;
+  bloom.build_for_ancestors(node);
+
+  std::vector<CascadeCandidate> candidates;
+  bool anyRuleMatched = false;
+  for (const auto& ir : *bucket) {
+    if (!selectors::matches_selector(ir.selector, node, &bloom)) continue;
+    anyRuleMatched = true;
+    uint32_t declIdx = 0;
+    for (const auto& decl : ir.block->declarations()) {
+      ++declIdx;
+      if (decl.is_custom()) {
+        candidates.push_back({static_cast<uint8_t>(ir.origin), decl.important,
+                              ir.layer_priority, ir.selector.specificity,
+                              ir.global_order * 1024u + declIdx, decl.name,
+                              decl.value});
+        continue;
+      }
+      auto expanded = properties::expand_shorthand(decl.name, decl.value);
+      for (auto& [lhName, lhVal] : expanded) {
+        candidates.push_back({static_cast<uint8_t>(ir.origin), decl.important,
+                              ir.layer_priority, ir.selector.specificity,
+                              ir.global_order * 1024u + declIdx,
+                              std::move(lhName), std::move(lhVal)});
+      }
+    }
+  }
+  if (!anyRuleMatched) return std::nullopt;
+
+  std::stable_sort(candidates.begin(), candidates.end(), HigherPriority);
+
+  values::computed::ComputedValues out =
+      values::computed::ComputedValues::inherit_from(originating_style);
+  for (const auto& c : candidates) {
+    if (c.name.size() >= 2 && c.name[0] == '-' && c.name[1] == '-') {
+      out.custom_properties[c.name] = c.value;
+    }
+  }
+  properties::resolve_custom_properties_map(out.custom_properties);
+
+  for (const auto& c : candidates) {
+    if (c.name == "font-size") {
+      properties::apply_property_to_computed(
+          c.name, c.value, out, &originating_style, mMediaCtx.root_font_size,
+          mMediaCtx.viewport_width, mMediaCtx.viewport_height);
+    }
+  }
+  for (const auto& c : candidates) {
+    if (c.name == "color") {
+      properties::apply_property_to_computed(
+          c.name, c.value, out, &originating_style, mMediaCtx.root_font_size,
+          mMediaCtx.viewport_width, mMediaCtx.viewport_height);
+    }
+  }
+  for (const auto& c : candidates) {
+    if ((c.name.size() >= 2 && c.name[0] == '-' && c.name[1] == '-') ||
+        c.name == "font-size" || c.name == "color") {
+      continue;
+    }
+    properties::apply_property_to_computed(
+        c.name, c.value, out, &originating_style, mMediaCtx.root_font_size,
+        mMediaCtx.viewport_width, mMediaCtx.viewport_height);
+  }
+
+  if (!out.has_content) return std::nullopt;
+  if (out.border_top.use_current_color) out.border_top.color = out.color;
+  if (out.border_right.use_current_color) out.border_right.color = out.color;
+  if (out.border_bottom.use_current_color) out.border_bottom.color = out.color;
+  if (out.border_left.use_current_color) out.border_left.color = out.color;
   return out;
 }
 

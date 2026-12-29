@@ -38,8 +38,11 @@
 #include "network/quic/neqo_quic.hpp"
 #include "network/url/standard_url.hpp"
 #include "network/websocket/websocket.hpp"
+#include "security/cert_verifier.hpp"
 #include "security/csp.hpp"
+#include "security/referrer_policy.hpp"
 #include "security/site_security.hpp"
+#include "security/url_classifier.hpp"
 #include "storage/indexed_db.hpp"
 #include "style/stylist.hpp"
 #include "wasm/wasm_engine.hpp"
@@ -294,9 +297,11 @@ void FuzzNetworkSecurityAndStorage() {
   auto dnsParsed = network::dns::ParseDnsResponse(dnsLoop);
   EXPECT_TRUE(!dnsParsed.has_value());  // Циклический указатель обязан быть безопасно отклонён!
 
-  // 4. Security (CSP, HSTS, CookieService, PasswordManager) и IndexedDB binary CRC
+  // 4. Security (CSP, HSTS, Safe Browsing, ReferrerPolicy, CertVerifier, CookieService, PasswordManager)
   security::csp::CspContext csp(security::Origin::fromUrl("https://fuzz.example"), "https://fuzz.example");
   security::HstsService hsts;
+  security::safebrowsing::UrlClassifierService sb;
+  security::certs::CertPinningService pins;
   network::cookie::CookieService cs;
   security::PasswordManager pm;
   for (int i = 0; i < 40; ++i) {
@@ -306,6 +311,34 @@ void FuzzNetworkSecurityAndStorage() {
     (void)cs.SetCookieFromHeader("fuzz.example", "/", true, s, 1000);
     (void)cs.DeserializeJson(s, 1000);
     (void)pm.importEncryptedJson(s, "pwd");
+    (void)security::safebrowsing::CanonicalizeUrl(s);
+    (void)sb.classify(s);
+    (void)security::safebrowsing::DecodeRiceGolombDeltas(
+        reinterpret_cast<const uint8_t*>(s.data()), s.size(), 1, static_cast<uint8_t>(i % 35), 256);
+    auto rp = security::ParseReferrerPolicyHeader(s);
+    (void)security::ComputeReferrer("https://fuzz.example/a?x=1", s, rp);
+    (void)security::certs::MatchesHostnameRfc6125(s, "sub.fuzz.example");
+    (void)pins.processHeader("fuzz.example", s, 1000);
+    (void)security::certs::VerifyX509CertificatePem(s, "fuzz.example", 1000);
+  }
+
+  // 5. Фаззинг PDF-экспорта, Reader Mode, Find-in-Page и JS Intl/DataView/structuredClone
+  {
+    chrome::BrowserEngine pdfEng(400, 300);
+    auto* t = pdfEng.openTab("about:blank");
+    t->loadHtml("<style>.x::before{content:counter(c) attr(data-a);counter-increment:c 2147483647;}</style>"
+                "<article><p class='x' data-a='()\\\\'>PDF & Reader fuzz (test)</p></article>",
+                "https://pdf.fuzz/");
+    (void)t->exportPdfBytes();
+    (void)t->extractReaderArticle();
+    (void)t->findInPageDetailed("fuzz");
+    (void)t->evalJs(R"(
+      try { new Intl.NumberFormat('en-US').format(1e300); } catch(e) {}
+      try { new Intl.DateTimeFormat('ru-RU').format(1e20); } catch(e) {}
+      try { new Intl.PluralRules('ru-RU').select(1e25); } catch(e) {}
+      try { const dv = new DataView(new ArrayBuffer(8)); dv.setInt32(0, 1e30, true); dv.getFloat64(0); } catch(e) {}
+      try { const a = {}; a.self = a; structuredClone(a); } catch(e) {}
+    )");
   }
 
   // IndexedDB binary deserialization с порчей контрольной суммы

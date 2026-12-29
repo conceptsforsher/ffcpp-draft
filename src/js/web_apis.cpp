@@ -643,13 +643,108 @@ void DomBridge::InstallWebPlatformApis() {
 
   auto originTime = std::chrono::steady_clock::now();
 
-  // 1. performance.now()
+  // 1. performance (High Resolution Time + User Timing Level 3: mark/measure/getEntries)
+  struct PerfEntry {
+    std::string name;
+    std::string entryType;  // "mark" | "measure"
+    double startTime{0.0};
+    double duration{0.0};
+  };
+  auto perfEntries = std::make_shared<std::vector<PerfEntry>>();
+  auto perfNowMs = [originTime]() -> double {
+    auto dt = std::chrono::steady_clock::now() - originTime;
+    return std::chrono::duration<double, std::milli>(dt).count();
+  };
+  auto makePerfEntryObj = [](Runtime& rt, const PerfEntry& e) -> JsObject* {
+    auto* o = rt.newObject();
+    o->defineData("name", Value::String(e.name));
+    o->defineData("entryType", Value::String(e.entryType));
+    o->defineData("startTime", Value::Number(e.startTime));
+    o->defineData("duration", Value::Number(e.duration));
+    return o;
+  };
   JsObject* perfObj = mRt.newObject();
   perfObj->defineData("now", Value::Object(mRt.newNativeFunction(
-      "now", [originTime](Runtime&, Value, const std::vector<Value>&) {
-        auto dt = std::chrono::steady_clock::now() - originTime;
-        double ms = std::chrono::duration<double, std::milli>(dt).count();
-        return Value::Number(ms);
+      "now", [perfNowMs](Runtime&, Value, const std::vector<Value>&) {
+        return Value::Number(perfNowMs());
+      })));
+  perfObj->defineData("mark", Value::Object(mRt.newNativeFunction(
+      "mark", [perfEntries, perfNowMs, makePerfEntryObj](
+                  Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string name = a.empty() ? "" : a[0].toString();
+        double t = perfNowMs();
+        if (a.size() >= 2 && a[1].isObject() && a[1].objVal) {
+          Value st = a[1].objVal->get("startTime", &rt, a[1].objVal);
+          if (st.isNumber()) t = st.toNumber();
+        }
+        PerfEntry e{name, "mark", t, 0.0};
+        perfEntries->push_back(e);
+        return Value::Object(makePerfEntryObj(rt, e));
+      })));
+  perfObj->defineData("measure", Value::Object(mRt.newNativeFunction(
+      "measure", [perfEntries, perfNowMs, makePerfEntryObj](
+                     Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string name = a.empty() ? "" : a[0].toString();
+        auto findMark = [&](const std::string& m) -> double {
+          for (auto it = perfEntries->rbegin(); it != perfEntries->rend(); ++it) {
+            if (it->entryType == "mark" && it->name == m) return it->startTime;
+          }
+          return 0.0;
+        };
+        double startT = (a.size() >= 2 && !a[1].isNullish())
+                            ? (a[1].isNumber() ? a[1].toNumber() : findMark(a[1].toString()))
+                            : 0.0;
+        double endT = (a.size() >= 3 && !a[2].isNullish())
+                          ? (a[2].isNumber() ? a[2].toNumber() : findMark(a[2].toString()))
+                          : perfNowMs();
+        PerfEntry e{name, "measure", startT, std::max(0.0, endT - startT)};
+        perfEntries->push_back(e);
+        return Value::Object(makePerfEntryObj(rt, e));
+      })));
+  perfObj->defineData("getEntries", Value::Object(mRt.newNativeFunction(
+      "getEntries", [perfEntries, makePerfEntryObj](Runtime& rt, Value, const std::vector<Value>&) {
+        std::vector<Value> arr;
+        for (const auto& e : *perfEntries) arr.push_back(Value::Object(makePerfEntryObj(rt, e)));
+        return Value::Object(rt.newArray(std::move(arr)));
+      })));
+  perfObj->defineData("getEntriesByName", Value::Object(mRt.newNativeFunction(
+      "getEntriesByName", [perfEntries, makePerfEntryObj](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string nm = a.empty() ? "" : a[0].toString();
+        std::string typeFilter = (a.size() >= 2 && !a[1].isNullish()) ? a[1].toString() : "";
+        std::vector<Value> arr;
+        for (const auto& e : *perfEntries) {
+          if (e.name == nm && (typeFilter.empty() || e.entryType == typeFilter)) {
+            arr.push_back(Value::Object(makePerfEntryObj(rt, e)));
+          }
+        }
+        return Value::Object(rt.newArray(std::move(arr)));
+      })));
+  perfObj->defineData("getEntriesByType", Value::Object(mRt.newNativeFunction(
+      "getEntriesByType", [perfEntries, makePerfEntryObj](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string tp = a.empty() ? "" : a[0].toString();
+        std::vector<Value> arr;
+        for (const auto& e : *perfEntries) {
+          if (e.entryType == tp) arr.push_back(Value::Object(makePerfEntryObj(rt, e)));
+        }
+        return Value::Object(rt.newArray(std::move(arr)));
+      })));
+  perfObj->defineData("clearMarks", Value::Object(mRt.newNativeFunction(
+      "clearMarks", [perfEntries](Runtime&, Value, const std::vector<Value>& a) {
+        std::string nm = a.empty() ? "" : a[0].toString();
+        perfEntries->erase(std::remove_if(perfEntries->begin(), perfEntries->end(),
+            [&](const PerfEntry& e) {
+              return e.entryType == "mark" && (nm.empty() || e.name == nm);
+            }), perfEntries->end());
+        return Value::Undefined();
+      })));
+  perfObj->defineData("clearMeasures", Value::Object(mRt.newNativeFunction(
+      "clearMeasures", [perfEntries](Runtime&, Value, const std::vector<Value>& a) {
+        std::string nm = a.empty() ? "" : a[0].toString();
+        perfEntries->erase(std::remove_if(perfEntries->begin(), perfEntries->end(),
+            [&](const PerfEntry& e) {
+              return e.entryType == "measure" && (nm.empty() || e.name == nm);
+            }), perfEntries->end());
+        return Value::Undefined();
       })));
   defGlobal("performance", Value::Object(perfObj));
 
@@ -1346,6 +1441,56 @@ void DomBridge::InstallWebPlatformApis() {
   navObj->defineData("onLine", Value::Bool(true));
   navObj->defineData("hardwareConcurrency", Value::Number(
       static_cast<double>(std::max(1u, std::thread::hardware_concurrency()))));
+
+  // navigator.permissions.query({ name }) (W3C Permissions API)
+  JsObject* permsObj = mRt.newObject();
+  permsObj->defineData("query", Value::Object(mRt.newNativeFunction(
+      "query", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.empty() || !a[0].isObject() || !a[0].objVal) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "permissions.query requires descriptor object")));
+          return Value::Object(prom);
+        }
+        std::string permName = a[0].objVal->get("name", &rt, a[0].objVal).toString();
+        std::string origin = ParseJsUrl(mWindow.document().url).origin();
+        std::string state = "prompt";
+        if (mPermissionQuery) {
+          state = mPermissionQuery(origin, permName);
+        }
+        auto* status = rt.newObject();
+        status->defineData("name", Value::String(permName));
+        status->defineData("state", Value::String(state));
+        rt.resolvePromise(prom, Value::Object(status));
+        return Value::Object(prom);
+      })));
+  navObj->defineData("permissions", Value::Object(permsObj));
+
+  // navigator.clipboard (W3C Clipboard API)
+  JsObject* clipObj = mRt.newObject();
+  clipObj->defineData("writeText", Value::Object(mRt.newNativeFunction(
+      "writeText", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        std::string origin = ParseJsUrl(mWindow.document().url).origin();
+        if (mPermissionQuery && mPermissionQuery(origin, "clipboard-write") == "denied") {
+          rt.rejectPromise(prom, Value::Object(rt.newError("NotAllowedError", "Clipboard write denied")));
+          return Value::Object(prom);
+        }
+        *mClipboardText = a.empty() ? "" : a[0].toString();
+        rt.resolvePromise(prom, Value::Undefined());
+        return Value::Object(prom);
+      })));
+  clipObj->defineData("readText", Value::Object(mRt.newNativeFunction(
+      "readText", [this](Runtime& rt, Value, const std::vector<Value>&) {
+        JsObject* prom = rt.newPromise();
+        std::string origin = ParseJsUrl(mWindow.document().url).origin();
+        if (mPermissionQuery && mPermissionQuery(origin, "clipboard-read") == "denied") {
+          rt.rejectPromise(prom, Value::Object(rt.newError("NotAllowedError", "Clipboard read denied")));
+          return Value::Object(prom);
+        }
+        rt.resolvePromise(prom, Value::String(*mClipboardText));
+        return Value::Object(prom);
+      })));
+  navObj->defineData("clipboard", Value::Object(clipObj));
   defGlobal("navigator", Value::Object(navObj));
 
   // 13. location (живое отражение mWindow.document().url)
@@ -2784,6 +2929,213 @@ void DomBridge::InstallWebPlatformApis() {
           return obj;
         };
         return Value::Object(makeBlobObj(rt, rec));
+      })));
+
+  // 25. ResizeObserver (W3C Resize Observer Level 1, поверх живого PresShell)
+  defGlobal("ResizeObserver", Value::Object(mRt.newNativeFunction(
+      "ResizeObserver", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty() || !a[0].isCallable()) {
+          rt.throwError("TypeError", "ResizeObserver requires a callback function");
+        }
+        Value cb = a[0];
+        auto observed = std::make_shared<std::vector<dom::Element*>>();
+        auto* obsObj = rt.newObject();
+        obsObj->defineData("observe", Value::Object(rt.newNativeFunction(
+            "observe", [this, cb, observed, obsObj](Runtime& r, Value, const std::vector<Value>& oa) {
+              if (oa.empty() || !oa[0].isObject() || !oa[0].objVal ||
+                  oa[0].objVal->hostTag != "Element" || !oa[0].objVal->hostPtr) {
+                return Value::Undefined();
+              }
+              auto* targetEl = static_cast<dom::Element*>(oa[0].objVal->hostPtr);
+              if (std::find(observed->begin(), observed->end(), targetEl) == observed->end()) {
+                observed->push_back(targetEl);
+              }
+              r.enqueueMicrotask([this, &r, cb, observed, obsObj, targetEl]() {
+                if (std::find(observed->begin(), observed->end(), targetEl) == observed->end()) {
+                  return;
+                }
+                float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+                if (mLayoutRectQuery) {
+                  if (auto rect = mLayoutRectQuery(targetEl)) {
+                    x = (*rect)[0]; y = (*rect)[1]; w = (*rect)[2]; h = (*rect)[3];
+                  }
+                }
+                auto* cr = r.newObject();
+                cr->defineData("x", Value::Number(x));
+                cr->defineData("y", Value::Number(y));
+                cr->defineData("left", Value::Number(x));
+                cr->defineData("top", Value::Number(y));
+                cr->defineData("width", Value::Number(w));
+                cr->defineData("height", Value::Number(h));
+                cr->defineData("right", Value::Number(x + w));
+                cr->defineData("bottom", Value::Number(y + h));
+
+                auto* boxSz = r.newObject();
+                boxSz->defineData("inlineSize", Value::Number(w));
+                boxSz->defineData("blockSize", Value::Number(h));
+
+                auto* entry = r.newObject();
+                entry->defineData("target", Value::Object(wrapElement(targetEl)));
+                entry->defineData("contentRect", Value::Object(cr));
+                entry->defineData("borderBoxSize", Value::Object(r.newArray({Value::Object(boxSz)})));
+                entry->defineData("contentBoxSize", Value::Object(r.newArray({Value::Object(boxSz)})));
+
+                r.call(cb, Value::Object(obsObj),
+                       {Value::Object(r.newArray({Value::Object(entry)})),
+                        Value::Object(obsObj)});
+              });
+              return Value::Undefined();
+            })));
+        obsObj->defineData("unobserve", Value::Object(rt.newNativeFunction(
+            "unobserve", [observed](Runtime&, Value, const std::vector<Value>& oa) {
+              if (!oa.empty() && oa[0].isObject() && oa[0].objVal &&
+                  oa[0].objVal->hostTag == "Element") {
+                auto* targetEl = static_cast<dom::Element*>(oa[0].objVal->hostPtr);
+                observed->erase(std::remove(observed->begin(), observed->end(), targetEl),
+                                observed->end());
+              }
+              return Value::Undefined();
+            })));
+        obsObj->defineData("disconnect", Value::Object(rt.newNativeFunction(
+            "disconnect", [observed](Runtime&, Value, const std::vector<Value>&) {
+              observed->clear();
+              return Value::Undefined();
+            })));
+        return Value::Object(obsObj);
+      })));
+
+  // 26. IntersectionObserver (W3C Intersection Observer, поверх PresShell + viewport)
+  defGlobal("IntersectionObserver", Value::Object(mRt.newNativeFunction(
+      "IntersectionObserver", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty() || !a[0].isCallable()) {
+          rt.throwError("TypeError", "IntersectionObserver requires a callback function");
+        }
+        Value cb = a[0];
+        dom::Element* rootEl = nullptr;
+        double threshold = 0.0;
+        if (a.size() >= 2 && a[1].isObject() && a[1].objVal) {
+          Value rv = a[1].objVal->get("root", &rt, a[1].objVal);
+          if (rv.isObject() && rv.objVal && rv.objVal->hostTag == "Element") {
+            rootEl = static_cast<dom::Element*>(rv.objVal->hostPtr);
+          }
+          Value tv = a[1].objVal->get("threshold", &rt, a[1].objVal);
+          if (tv.isNumber()) threshold = std::clamp(tv.toNumber(), 0.0, 1.0);
+        }
+        auto observed = std::make_shared<std::vector<dom::Element*>>();
+        auto pending = std::make_shared<std::vector<Value>>();
+        auto* obsObj = rt.newObject();
+        obsObj->defineData("thresholds", Value::Object(rt.newArray({Value::Number(threshold)})));
+
+        auto buildEntry = [this, rootEl, threshold](Runtime& r, dom::Element* targetEl) -> JsObject* {
+          float tx = 0.0f, ty = 0.0f, tw = 0.0f, th = 0.0f;
+          if (mLayoutRectQuery) {
+            if (auto rect = mLayoutRectQuery(targetEl)) {
+              tx = (*rect)[0]; ty = (*rect)[1]; tw = (*rect)[2]; th = (*rect)[3];
+            }
+          }
+          float rx = static_cast<float>(mWindow.scrollX);
+          float ry = static_cast<float>(mWindow.scrollY);
+          float rw = static_cast<float>(mWindow.innerWidth);
+          float rh = static_cast<float>(mWindow.innerHeight);
+          if (rootEl && mLayoutRectQuery) {
+            if (auto rr = mLayoutRectQuery(rootEl)) {
+              rx = (*rr)[0]; ry = (*rr)[1]; rw = (*rr)[2]; rh = (*rr)[3];
+            }
+          }
+          float ix0 = std::max(tx, rx);
+          float iy0 = std::max(ty, ry);
+          float ix1 = std::min(tx + tw, rx + rw);
+          float iy1 = std::min(ty + th, ry + rh);
+          float iw = std::max(0.0f, ix1 - ix0);
+          float ih = std::max(0.0f, iy1 - iy0);
+          double targetArea = static_cast<double>(tw) * static_cast<double>(th);
+          double interArea = static_cast<double>(iw) * static_cast<double>(ih);
+          double ratio = (targetArea > 0.0) ? std::clamp(interArea / targetArea, 0.0, 1.0)
+                                            : ((iw >= 0.0f && ih >= 0.0f && ix1 >= ix0 && iy1 >= iy0) ? 1.0 : 0.0);
+          bool isInter = (interArea > 0.0) && (ratio >= threshold);
+
+          auto mkRect = [&](float x, float y, float w, float h) -> JsObject* {
+            auto* o = r.newObject();
+            o->defineData("x", Value::Number(x));
+            o->defineData("y", Value::Number(y));
+            o->defineData("left", Value::Number(x));
+            o->defineData("top", Value::Number(y));
+            o->defineData("width", Value::Number(w));
+            o->defineData("height", Value::Number(h));
+            o->defineData("right", Value::Number(x + w));
+            o->defineData("bottom", Value::Number(y + h));
+            return o;
+          };
+          auto* entry = r.newObject();
+          entry->defineData("target", Value::Object(wrapElement(targetEl)));
+          entry->defineData("boundingClientRect", Value::Object(mkRect(tx, ty, tw, th)));
+          entry->defineData("rootBounds", Value::Object(mkRect(rx, ry, rw, rh)));
+          entry->defineData("intersectionRect", Value::Object(mkRect(ix0, iy0, iw, ih)));
+          entry->defineData("intersectionRatio", Value::Number(ratio));
+          entry->defineData("isIntersecting", Value::Bool(isInter));
+          return entry;
+        };
+
+        obsObj->defineData("observe", Value::Object(rt.newNativeFunction(
+            "observe", [cb, observed, pending, obsObj, buildEntry](
+                           Runtime& r, Value, const std::vector<Value>& oa) {
+              if (oa.empty() || !oa[0].isObject() || !oa[0].objVal ||
+                  oa[0].objVal->hostTag != "Element" || !oa[0].objVal->hostPtr) {
+                return Value::Undefined();
+              }
+              auto* targetEl = static_cast<dom::Element*>(oa[0].objVal->hostPtr);
+              if (std::find(observed->begin(), observed->end(), targetEl) == observed->end()) {
+                observed->push_back(targetEl);
+              }
+              r.enqueueMicrotask([&r, cb, observed, obsObj, buildEntry, targetEl]() {
+                if (std::find(observed->begin(), observed->end(), targetEl) == observed->end()) {
+                  return;
+                }
+                JsObject* entry = buildEntry(r, targetEl);
+                r.call(cb, Value::Object(obsObj),
+                       {Value::Object(r.newArray({Value::Object(entry)})),
+                        Value::Object(obsObj)});
+              });
+              (void)pending;
+              return Value::Undefined();
+            })));
+        obsObj->defineData("unobserve", Value::Object(rt.newNativeFunction(
+            "unobserve", [observed](Runtime&, Value, const std::vector<Value>& oa) {
+              if (!oa.empty() && oa[0].isObject() && oa[0].objVal &&
+                  oa[0].objVal->hostTag == "Element") {
+                auto* targetEl = static_cast<dom::Element*>(oa[0].objVal->hostPtr);
+                observed->erase(std::remove(observed->begin(), observed->end(), targetEl),
+                                observed->end());
+              }
+              return Value::Undefined();
+            })));
+        obsObj->defineData("disconnect", Value::Object(rt.newNativeFunction(
+            "disconnect", [observed, pending](Runtime&, Value, const std::vector<Value>&) {
+              observed->clear();
+              pending->clear();
+              return Value::Undefined();
+            })));
+        obsObj->defineData("takeRecords", Value::Object(rt.newNativeFunction(
+            "takeRecords", [pending](Runtime& r, Value, const std::vector<Value>&) {
+              auto res = *pending;
+              pending->clear();
+              return Value::Object(r.newArray(std::move(res)));
+            })));
+        return Value::Object(obsObj);
+      })));
+
+  // 27. new Audio(src?) (HTMLAudioElement)
+  defGlobal("Audio", Value::Object(mRt.newNativeFunction(
+      "Audio", [this](Runtime&, Value, const std::vector<Value>& a) {
+        auto el = mWindow.document().createElement("audio");
+        dom::Element* raw = el.get();
+        if (mDetachedPool) (*mDetachedPool)[raw] = std::move(el);
+        JsObject* wrapped = wrapElement(raw);
+        if (!a.empty() && !a[0].isNullish()) {
+          raw->setAttribute("src", a[0].toString());
+          LoadMediaSourceForElement(raw);
+        }
+        return Value::Object(wrapped);
       })));
 
   // Подключаем WebSocket, BroadcastChannel, Web Workers, CacheStorage и ServiceWorker

@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "chrome/reader_and_find.hpp"
 #include "compositor/compositor.hpp"
 #include "dom/a11y_tree.hpp"
 #include "dom/dom.hpp"
@@ -37,8 +38,11 @@
 #include "platform/prefs/preferences.hpp"
 #include "security/cors_sri.hpp"
 #include "security/csp.hpp"
+#include "security/referrer_policy.hpp"
 #include "security/site_security.hpp"
+#include "security/url_classifier.hpp"
 #include "style/stylist.hpp"
+#include "webrender/pdf_export.hpp"
 #include "widget/widget.hpp"
 
 namespace chrome {
@@ -124,6 +128,11 @@ class PermissionManager {
  public:
   void set(std::string_view origin, std::string_view permission, PermissionState state);
   PermissionState get(std::string_view origin, std::string_view permission) const;
+  static std::string toW3cStateString(PermissionState state);
+
+  // Персистентная сериализация/загрузка разрешений в JSON (permissions.json).
+  std::string saveJson() const;
+  bool loadJson(std::string_view json);
 
  private:
   std::unordered_map<std::string, PermissionState> mPerms;
@@ -164,10 +173,12 @@ struct DownloadItem {
 
 class DownloadManager {
  public:
-  DownloadItem download(std::string_view url, const std::string& targetPath,
-                        network::http::HttpClient& client,
-                        network::cookie::CookieService& cookies,
-                        const TrackingProtection* tracking = nullptr);
+  DownloadItem download(
+      std::string_view url, const std::string& targetPath,
+      network::http::HttpClient& client,
+      network::cookie::CookieService& cookies,
+      const TrackingProtection* tracking = nullptr,
+      const security::safebrowsing::UrlClassifierService* safeBrowsing = nullptr);
 
   const std::vector<DownloadItem>& downloads() const noexcept { return mItems; }
   std::optional<DownloadItem> findById(uint64_t id) const;
@@ -210,11 +221,13 @@ class BrowserTab {
 
   void resize(int width, int height);
   void setFetchHandler(js::FetchHandler handler);
+  void setPermissionQueryHandler(js::PermissionQueryFn handler);
   void loadHtml(std::string_view html, std::string_view url,
                 const std::vector<std::string>& extraCss = {},
                 bool executeScripts = true,
                 const std::vector<std::string>& cspHeaders = {},
-                const std::vector<std::string>& cspReportOnlyHeaders = {});
+                const std::vector<std::string>& cspReportOnlyHeaders = {},
+                security::ReferrerPolicy headerReferrerPolicy = security::ReferrerPolicy::Empty);
 
   // Пересчёт стилей, раскладки и композитинг кадра в Swapchain.
   compositor::CompositeResult updateAndRender();
@@ -228,16 +241,26 @@ class BrowserTab {
   size_t tickAnimations(float elapsedSeconds);
   void scrollBy(float dx, float dy);
   size_t findInPage(std::string_view needle) const;
+  size_t findInPageDetailed(std::string_view needle, const FindOptions& opts = {});
+  FindInPageController& finder() noexcept { return mFinder; }
+  const FindInPageController& finder() const noexcept { return mFinder; }
+  ReaderArticle extractReaderArticle() const;
 
-  // Инспекция (DevTools / --dump-dom / --screenshot / Accessibility Inspector).
+  // Инспекция (DevTools / --dump-dom / --screenshot / --print-to-pdf / Accessibility Inspector).
   std::string dumpDom() const;
   std::string dumpAccessibilityTreeJson() const;
   std::string inspectBoxModel(std::string_view selector) const;
   bool saveScreenshotPng(const std::string& path) const;
   bool saveScreenshotPpm(const std::string& path) const;
+  webrender::pdf::PdfExportResult exportPdfBytes(
+      const webrender::pdf::PdfPageOptions& opts = {}) const;
+  bool exportPdf(const std::string& path,
+                 const webrender::pdf::PdfPageOptions& opts = {}) const;
 
   security::csp::CspContext& csp() noexcept { return mCsp; }
   const security::csp::CspContext& csp() const noexcept { return mCsp; }
+  security::ReferrerPolicy referrerPolicy() const noexcept { return mReferrerPolicy; }
+  void setReferrerPolicy(security::ReferrerPolicy p) noexcept { mReferrerPolicy = p; }
 
   dom::Window& window() noexcept { return mWindow; }
   const dom::Window& window() const noexcept { return mWindow; }
@@ -260,7 +283,11 @@ class BrowserTab {
   layout::PresShell mPresShell;
   compositor::CompositorBridge mCompositor;
   security::csp::CspContext mCsp;
+  security::ReferrerPolicy mReferrerPolicy{
+      security::ReferrerPolicy::StrictOriginWhenCrossOrigin};
   js::FetchHandler mFetchHandler;
+  js::PermissionQueryFn mPermissionQueryHandler;
+  FindInPageController mFinder;
 };
 
 class BrowserEngine {
@@ -310,6 +337,12 @@ class BrowserEngine {
   const security::HstsService& hsts() const noexcept { return mHsts; }
   security::PasswordManager& passwords() noexcept { return mPasswords; }
   const security::PasswordManager& passwords() const noexcept { return mPasswords; }
+  security::safebrowsing::UrlClassifierService& safeBrowsing() noexcept {
+    return mSafeBrowsing;
+  }
+  const security::safebrowsing::UrlClassifierService& safeBrowsing() const noexcept {
+    return mSafeBrowsing;
+  }
   const std::vector<NetworkLogEntry>& networkLog() const noexcept { return mNetworkLog; }
   std::unordered_map<std::string, std::string>& preferences() noexcept { return mPrefs; }
   platform::Preferences& libpref() noexcept { return mLibPref; }
@@ -332,7 +365,8 @@ class BrowserEngine {
       std::string_view hintMime, std::string_view charsetHint, bool jsEnabled,
       bool fetchSubresources, bool allowSniff = true,
       const std::vector<std::string>& cspHeaders = {},
-      const std::vector<std::string>& cspReportOnlyHeaders = {});
+      const std::vector<std::string>& cspReportOnlyHeaders = {},
+      security::ReferrerPolicy headerReferrerPolicy = security::ReferrerPolicy::Empty);
   js::FetchResponse HandleJsFetch(BrowserTab& tab, const js::FetchRequest& req);
   std::vector<std::string> FetchLinkedStylesheets(
       const dom::Document& doc, std::string_view baseUrl,
@@ -354,6 +388,7 @@ class BrowserEngine {
   DownloadManager mDownloads;
   security::HstsService mHsts;
   security::PasswordManager mPasswords;
+  security::safebrowsing::UrlClassifierService mSafeBrowsing;
   std::vector<NetworkLogEntry> mNetworkLog;
   std::unordered_map<std::string, std::string> mPrefs;
   platform::Preferences mLibPref;

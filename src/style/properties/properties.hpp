@@ -142,6 +142,8 @@ enum class PropertyId : uint16_t {
   user_select,
   list_style_type,
   content,
+  counter_reset,
+  counter_increment,
   vertical_align,
   table_layout,
   border_collapse,

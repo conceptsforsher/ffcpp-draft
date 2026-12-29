@@ -51,6 +51,12 @@ class Stylist {
       const gecko::GeckoNode& node,
       const values::computed::ComputedValues* parent_style = nullptr) const;
 
+  // Вычисление стилей псевдоэлемента ::before или ::after (возвращает nullopt, если content не задан).
+  std::optional<values::computed::ComputedValues> compute_pseudo_style(
+      const gecko::GeckoNode& node,
+      std::string_view pseudo_name,
+      const values::computed::ComputedValues& originating_style) const;
+
   // Рекурсивный расчёт стилей всего поддерева DOM с кэшем разделения и Bloom-фильтром.
   void style_tree(gecko::GeckoNode& root) const;
 
@@ -92,6 +98,8 @@ class Stylist {
   std::unordered_map<std::string, std::vector<IndexedRule>> mClassMap;
   std::unordered_map<std::string, std::vector<IndexedRule>> mTagMap;
   std::vector<IndexedRule> mUniversalRules;
+  std::vector<IndexedRule> mBeforeRules;
+  std::vector<IndexedRule> mAfterRules;
 
   invalidation::InvalidationMap mInvalidationMap;
   bool mDirty{true};
