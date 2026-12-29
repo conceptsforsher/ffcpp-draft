@@ -78,7 +78,7 @@ T(logical_margin) { LogicalMargin m(10,20,30,40); EQ(m.block_start,10); EQ(m.blo
 T(logical_writing_mode) { ComputedWritingMode wm; OK(wm.is_horizontal()); OK(wm.is_ltr()); }
 T(logical_to_physical) { EQ(static_cast<int>(logical_to_physical(LogicalSide::BlockStart,WritingMode::HorizontalTb,TextDirection::Ltr)),static_cast<int>(PhysicalSide::Top)); }
 T(media_rule_eval) { MediaRule r; r.set_condition("screen"); MediaEvaluationContext c; c.is_print=false; OK(r.evaluate(c)); c.is_print=true; OK(!r.evaluate(c)); }
-T(import_url) { ImportRule r; r.set_url("url(\\"style.css\\")"); EQ(r.url(),"style.css"); }
+T(import_url) { ImportRule r; r.set_url("url(\"style.css\")"); EQ(r.url(),"style.css"); }
 T(layer_naming) { LayerRule r; r.add_name_segment("base"); r.add_name_segment("theme"); EQ(r.full_name(),"base.theme"); }
 T(container_eval) { ContainerRule r; r.set_condition("(min-width: 400px)"); ContainerContext c; c.inline_size=500; OK(r.evaluate(c)); c.inline_size=300; OK(!r.evaluate(c)); }
 T(font_face_match) { FontFaceRule f; f.set_family("Test"); f.set_weight(400,700); OK(f.matches(500,100,FontStyle::Normal)); OK(!f.matches(300,100,FontStyle::Normal)); }

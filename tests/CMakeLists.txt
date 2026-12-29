@@ -11,3 +11,15 @@ add_test(NAME network_http_test COMMAND network_http_test)
 add_executable(network_protocols_test network_protocols_test.cpp)
 target_link_libraries(network_protocols_test PRIVATE network)
 add_test(NAME network_protocols_test COMMAND network_protocols_test)
+
+add_executable(style_test style_test.cpp)
+target_link_libraries(style_test PRIVATE style)
+add_test(NAME style_test COMMAND style_test)
+
+add_executable(style_engine_test style_engine_test.cpp)
+target_link_libraries(style_engine_test PRIVATE style)
+add_test(NAME style_engine_test COMMAND style_engine_test)
+
+add_executable(style_full_test style_full_test.cpp)
+target_link_libraries(style_full_test PRIVATE style)
+add_test(NAME style_full_test COMMAND style_full_test)
