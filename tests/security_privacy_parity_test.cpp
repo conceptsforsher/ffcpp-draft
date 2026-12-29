@@ -186,7 +186,7 @@ void TestReferrerPolicyAndLoopbackHeader() {
         seenRequests.push_back(req);
       }
       std::string resp;
-      if (req.find("GET /page1 ") != std::string::npos) {
+      if (req.find("GET /page1") != std::string::npos) {
         std::string body = "<!doctype html><html><head><title>P1</title></head><body>Hi</body></html>";
         resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nReferrer-Policy: origin\r\n"
                "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
