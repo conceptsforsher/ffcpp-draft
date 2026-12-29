@@ -47,6 +47,8 @@
 
 namespace {
 
+using namespace std::string_literals;
+
 int gPassed = 0;
 int gFailed = 0;
 
@@ -91,7 +93,7 @@ void FuzzHtmlAndStyle() {
   FuzzRng rng{0x1111};
   std::vector<std::string> htmlSeeds = {
       "",
-      std::string("<div>\0<script>alert(1)</script></div>", 35),
+      "<div>\0<script>alert(1)</script></div>"s,
       "<!doctype html><table><tr><td><p><b><i>unclosed",
       "&amp;&#99999999999999;&#xFFFFFFFF;&#0;&#x0;&unknown;",
       "<!-- unclosed comment <div id='a'",
@@ -200,11 +202,11 @@ void FuzzImagesAndAudio() {
   // Заведомо злонамеренные заголовки (гигантские размеры -> не должны выделять гигабайты)
   std::vector<std::string> imgSeeds = {
       // PNG с IHDR 0x7FFFFFFF x 0x7FFFFFFF
-      std::string("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x7f\xff\xff\xff\x7f\xff\xff\xff\x08\x06\x00\x00\x00", 33),
+      "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x7f\xff\xff\xff\x7f\xff\xff\xff\x08\x06\x00\x00\x00"s,
       // GIF89a усечённый
-      std::string("GIF89a\xff\xff\xff\xff\xf7\x00\x00", 13),
+      "GIF89a\xff\xff\xff\xff\xf7\x00\x00"s,
       // BMP с отрицательной/гигантской высотой
-      std::string("BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\xff\xff\xff\x7f\xff\xff\xff\x7f\x01\x00\x18\x00", 30),
+      "BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\xff\xff\xff\x7f\xff\xff\xff\x7f\x01\x00\x18\x00"s,
       // PPM P6 с гигантским размером
       "P6\n99999999 99999999\n255\nabc",
       // Сломанный SVG
@@ -220,8 +222,8 @@ void FuzzImagesAndAudio() {
 
   // WAV декодер на злонамеренных RIFF-чанках
   std::vector<std::string> wavSeeds = {
-      std::string("RIFF\xff\xff\xff\xffWAVEfmt \x10\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00", 28),
-      std::string("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x02\x00\x44\xac\x00\x00\x00\x00\x00\x00\x08\x00\x20\x00" "data\xff\xff\xff\x7f", 44),
+      "RIFF\xff\xff\xff\xffWAVEfmt \x10\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"s,
+      "RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x02\x00\x44\xac\x00\x00\x00\x00\x00\x00\x08\x00\x20\x00" "data\xff\xff\xff\x7f"s,
   };
   for (int i = 0; i < 40; ++i) {
     std::string data = (i < static_cast<int>(wavSeeds.size()))
@@ -241,7 +243,7 @@ void FuzzNetworkSecurityAndStorage() {
       "https://xn--zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.example/",
       "data:text/html;base64,!!!invalid!!!",
       "http://user:pass@example.com:99999999999999999999/path",
-      std::string("https://host/\0\r\n/path", 21),
+      "https://host/\0\r\n/path"s,
   };
   for (int i = 0; i < 60; ++i) {
     std::string u = (i < static_cast<int>(urlSeeds.size()))
@@ -277,7 +279,7 @@ void FuzzNetworkSecurityAndStorage() {
     network::websocket::FrameDecoder wsDec(false);
     std::vector<network::websocket::DecodedMessage> msgs;
     std::string pongs;
-    std::string wf = rng.mutate(std::string("\x81\x7f\xff\xff\xff\xff\xff\xff\xff\xff", 10), 3);
+    std::string wf = rng.mutate("\x81\x7f\xff\xff\xff\xff\xff\xff\xff\xff"s, 3);
     (void)wsDec.Feed(wf, msgs, pongs);
 
     (void)network::mime::SniffMimeType(raw, "application/octet-stream");
