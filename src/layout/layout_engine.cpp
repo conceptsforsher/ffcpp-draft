@@ -210,6 +210,7 @@ std::unique_ptr<LayoutBox> PresShell::BuildFrameTree(
     box->kind = BoxKind::Text;
     box->node = &node;
     box->style = parentStyle;
+    box->style.position = Position::Static;
     box->rawText = std::move(collapsed);
     return box;
   }
@@ -231,6 +232,8 @@ std::unique_ptr<LayoutBox> PresShell::BuildFrameTree(
 
   if (tag == "canvas") {
     box->kind = BoxKind::Canvas;
+  } else if (tag == "img") {
+    box->kind = BoxKind::Image;
   } else {
     switch (el.computedStyle.display) {
       case Display::Flex:
@@ -376,6 +379,37 @@ void PresShell::LayoutBlock(LayoutBox& box, float containingW,
     float h = !s.height.is_auto
                   ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
                   : static_cast<float>(ctx->height());
+    box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
+                      originY + box.margin.top + box.border.top + box.padding.top,
+                      w, h};
+    return;
+  }
+
+  if (box.kind == BoxKind::Image) {
+    auto* el = static_cast<dom::Element*>(box.node);
+    float natW = static_cast<float>(el->decodedImageWidth);
+    float natH = static_cast<float>(el->decodedImageHeight);
+    float attrW = 0.0f;
+    float attrH = 0.0f;
+    if (auto ws = el->getAttribute("width"); !ws.empty()) {
+      attrW = std::max(0.0f, std::strtof(ws.c_str(), nullptr));
+    }
+    if (auto hs = el->getAttribute("height"); !hs.empty()) {
+      attrH = std::max(0.0f, std::strtof(hs.c_str(), nullptr));
+    }
+    bool hasW = !s.width.is_auto || attrW > 0.0f;
+    bool hasH = !s.height.is_auto || attrH > 0.0f;
+    float w = !s.width.is_auto
+                  ? ResolveSpecifiedWidth(box, containingW, mViewportW, mViewportH)
+                  : (attrW > 0.0f ? attrW : natW);
+    float h = !s.height.is_auto
+                  ? ResolveSpecifiedHeight(box, containingH, mViewportW, mViewportH)
+                  : (attrH > 0.0f ? attrH : natH);
+    if (hasW && !hasH && natW > 0.0f && natH > 0.0f) {
+      h = w * (natH / natW);
+    } else if (!hasW && hasH && natW > 0.0f && natH > 0.0f) {
+      w = h * (natW / natH);
+    }
     box.contentBox = {originX + box.margin.left + box.border.left + box.padding.left,
                       originY + box.margin.top + box.border.top + box.padding.top,
                       w, h};
@@ -1081,12 +1115,22 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
     dl.pushBorder(bi);
   }
 
-  // 5. Содержимое <canvas> (живой RGBA8-буфер регистрируется в ResourceStore!)
+  // 5. Содержимое <canvas> и <img> (RGBA8-буфер регистрируется в ResourceStore!)
   if (box.kind == BoxKind::Canvas && box.node) {
     auto* el = static_cast<dom::Element*>(box.node);
     auto* ctx = el->getContext2D();
     if (ctx && !ctx->pixels().empty()) {
       auto key = resources.addImage(ctx->width(), ctx->height(), ctx->pixels());
+      dl.pushImage(box.contentBox.toWr(), key, rad, 1.0f, box.hitTag);
+    }
+  } else if (box.kind == BoxKind::Image && box.node) {
+    auto* el = static_cast<dom::Element*>(box.node);
+    if (el->decodedImageWidth > 0 && el->decodedImageHeight > 0 &&
+        el->decodedImageRgba.size() ==
+            static_cast<size_t>(el->decodedImageWidth) *
+                static_cast<size_t>(el->decodedImageHeight) * 4) {
+      auto key = resources.addImage(el->decodedImageWidth, el->decodedImageHeight,
+                                    el->decodedImageRgba);
       dl.pushImage(box.contentBox.toWr(), key, rad, 1.0f, box.hitTag);
     }
   }

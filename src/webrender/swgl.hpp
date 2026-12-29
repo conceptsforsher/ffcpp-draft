@@ -89,8 +89,9 @@ LayoutSize MeasureText(std::string_view utf8Text, float fontSize,
 void DrawText(Framebuffer& fb, const TextItem& item,
               const std::vector<ClipRegion>& clips);
 
-// Экспорт буфера в PNG (настоящий zlib-сжатый PNG) и PPM.
+// Экспорт буфера в PNG (настоящий zlib-сжатый PNG) и PPM (P6 binary).
 std::vector<uint8_t> EncodePng(const Framebuffer& fb);
+std::vector<uint8_t> EncodePpm(const Framebuffer& fb);
 bool SavePng(const Framebuffer& fb, const std::string& path);
 bool SavePpm(const Framebuffer& fb, const std::string& path);
 

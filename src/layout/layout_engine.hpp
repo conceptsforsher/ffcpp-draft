@@ -56,6 +56,7 @@ enum class BoxKind : uint8_t {
   TableCell,
   Text,
   Canvas,
+  Image,
   AnonymousBlock,
 };
 
@@ -104,8 +105,11 @@ struct LayoutBox {
   }
 
   bool isOutOfFlow() const noexcept {
-    return style.position == style::values::specified::Position::Absolute ||
-           style.position == style::values::specified::Position::Fixed;
+    // Текстовый фрейм наследует стиль родителя, но всегда участвует в инлайновом
+    // потоке своего родительского контейнера (даже внутри position: absolute/fixed).
+    return kind != BoxKind::Text &&
+           (style.position == style::values::specified::Position::Absolute ||
+            style.position == style::values::specified::Position::Fixed);
   }
 };
 

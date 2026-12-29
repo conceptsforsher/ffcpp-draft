@@ -172,11 +172,24 @@ void TestFullEndToEndHttpBrowser() {
   }
   EXPECT_TRUE(sawCacheHit);
 
-  // Шаг 5: FindBar и DevTools Box Model Inspector
+  // Шаг 5: FindBar, <img> декодирование и DevTools Box Model Inspector
   EXPECT_EQ(tab->findInPage("Activated"), size_t{1});
   std::string boxJson = tab->inspectBoxModel("#banner");
   EXPECT_TRUE(boxJson.find("\"width\":640") != std::string::npos);
   EXPECT_TRUE(boxJson.find("\"height\":80") != std::string::npos);
+
+  // Шаг 6: Проверка реального рендеринга <img> (data:image/svg+xml) через image_decoder + PresShell
+  tab->loadHtml(
+      "<!doctype html><html><body style='margin:0;padding:0;background:#ffffff;'>"
+      "<img id='badge' width='60' height='60' "
+      "src='data:image/svg+xml,<svg width=\"60\" height=\"60\">"
+      "<rect x=\"0\" y=\"0\" width=\"60\" height=\"60\" fill=\"#ff5500\"/></svg>'/>"
+      "</body></html>",
+      "about:img-test");
+  auto imgPx = tab->framebuffer().getPixel(30, 30);
+  EXPECT_EQ(imgPx.r, 255);
+  EXPECT_EQ(imgPx.g, 0x55);
+  EXPECT_EQ(imgPx.b, 0);
 
   server.Stop();
 }

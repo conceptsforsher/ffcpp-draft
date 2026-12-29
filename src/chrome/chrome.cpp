@@ -13,6 +13,8 @@
 #include <fstream>
 #include <sstream>
 
+#include "webrender/image_decoder.hpp"
+
 namespace chrome {
 
 namespace {
@@ -239,6 +241,18 @@ void BrowserTab::loadHtml(std::string_view html, std::string_view url,
   if (executeScripts) {
     mDomBridge->executeDocumentScripts(true);
   }
+  // Декодируем встроенные изображения <img src="data:..."> (PNG/GIF/BMP/PPM/SVG)
+  for (dom::Element* img : mWindow.document().getElementsByTagName("img")) {
+    std::string src = img->getAttribute("src");
+    if (src.rfind("data:", 0) == 0) {
+      if (auto decoded = webrender::image::DecodeDataUri(src);
+          decoded && decoded->valid()) {
+        img->decodedImageWidth = decoded->width;
+        img->decodedImageHeight = decoded->height;
+        img->decodedImageRgba = std::move(decoded->rgba);
+      }
+    }
+  }
   mCompositor.apz().scrollTo(0.0f, 0.0f);
   updateAndRender();
 }
@@ -295,7 +309,39 @@ void BrowserTab::scrollBy(float dx, float dy) {
 
 size_t BrowserTab::findInPage(std::string_view needle) const {
   if (needle.empty()) return 0;
-  std::string text = ToLowerAscii(mWindow.document().textContent());
+  // Собираем только видимый текст страницы (аналог Finder.sys.mjs),
+  // исключая содержимое <script>, <style>, <noscript>, <template>, <head>
+  // и элементов с display: none.
+  std::string visible;
+  auto collect = [&](auto& self, const dom::Node& node) -> void {
+    if (node.nodeType() == dom::NodeType::Text) {
+      visible += static_cast<const dom::Text&>(node).data();
+      visible.push_back(' ');
+      return;
+    }
+    if (node.nodeType() == dom::NodeType::Element) {
+      const auto& el = static_cast<const dom::Element&>(node);
+      const std::string& tag = el.localName();
+      if (tag == "script" || tag == "style" || tag == "noscript" ||
+          tag == "template" || tag == "head" || tag == "title") {
+        return;
+      }
+      if (el.computedStyle.display == style::values::specified::Display::None) {
+        return;
+      }
+    }
+    for (const auto& ch : node.childNodes()) {
+      self(self, *ch);
+    }
+  };
+  const dom::Element* root = mWindow.document().body();
+  if (root) {
+    collect(collect, *root);
+  } else {
+    collect(collect, mWindow.document());
+  }
+
+  std::string text = ToLowerAscii(visible);
   std::string q = ToLowerAscii(needle);
   size_t count = 0;
   size_t pos = 0;
@@ -447,6 +493,53 @@ std::vector<std::string> BrowserEngine::FetchLinkedStylesheets(
     }
   }
   return sheets;
+}
+
+bool BrowserEngine::FetchAndDecodeImages(BrowserTab& tab,
+                                         std::string_view baseUrl) {
+  bool loadedAny = false;
+  std::string firstHost = ExtractHost(baseUrl);
+
+  for (dom::Element* img : tab.window().document().getElementsByTagName("img")) {
+    if (img->decodedImageWidth > 0 && !img->decodedImageRgba.empty()) continue;
+    std::string src = img->getAttribute("src");
+    if (src.empty() || src.rfind("data:", 0) == 0) continue;
+
+    std::string fullUrl = ResolveRelativeUrl(baseUrl, src);
+    if (fullUrl.rfind("http://", 0) == 0 || fullUrl.rfind("https://", 0) == 0) {
+      if (mTracking.shouldBlock(fullUrl, firstHost)) {
+        mNetworkLog.push_back({"GET", fullUrl, 0, 0, false, true, 0.0});
+        continue;
+      }
+      auto resp = mHttpClient.Get(fullUrl);
+      mNetworkLog.push_back({"GET", fullUrl, resp.statusCode, resp.body.size(),
+                             false, false, 0.0});
+      if (resp.ok && resp.statusCode >= 200 && resp.statusCode < 300) {
+        if (auto decoded = webrender::image::DecodeImage(resp.body);
+            decoded && decoded->valid()) {
+          img->decodedImageWidth = decoded->width;
+          img->decodedImageHeight = decoded->height;
+          img->decodedImageRgba = std::move(decoded->rgba);
+          loadedAny = true;
+        }
+      }
+    } else if (fullUrl.rfind("file://", 0) == 0) {
+      std::string bytes = ReadFileToString(fullUrl.substr(7));
+      if (!bytes.empty()) {
+        if (auto decoded = webrender::image::DecodeImage(bytes);
+            decoded && decoded->valid()) {
+          img->decodedImageWidth = decoded->width;
+          img->decodedImageHeight = decoded->height;
+          img->decodedImageRgba = std::move(decoded->rgba);
+          loadedAny = true;
+        }
+      }
+    }
+  }
+  if (loadedAny) {
+    tab.updateAndRender();
+  }
+  return loadedAny;
 }
 
 std::string BrowserEngine::renderAboutPage(std::string_view aboutUrl) const {
@@ -620,6 +713,7 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     auto tmpDoc = dom::ParseHtmlDocument(cacheLookup.entry->body, url);
     auto extraCss = FetchLinkedStylesheets(*tmpDoc, url);
     tab->loadHtml(cacheLookup.entry->body, url, extraCss, jsEnabled);
+    FetchAndDecodeImages(*tab, url);
     tab->window().history.pushState(url, tab->title(), "");
     mPlaces.recordVisit(url, tab->title(), nowSec, true);
     mNetworkLog.push_back({"GET", url, cacheLookup.entry->statusCode,
@@ -668,6 +762,7 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
   auto extraCss = FetchLinkedStylesheets(*preDoc, url);
 
   tab->loadHtml(httpResp.body, url, extraCss, jsEnabled);
+  FetchAndDecodeImages(*tab, url);
   tab->window().history.pushState(url, tab->title(), "");
   mPlaces.recordVisit(url, tab->title(), nowSec, true);
 

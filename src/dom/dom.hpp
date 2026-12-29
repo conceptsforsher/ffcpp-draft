@@ -421,10 +421,13 @@ class Element : public Node {
   // Вычисленные стили Stylo (заполняются при Document::computeStyles)
   style::values::computed::ComputedValues computedStyle;
 
-  // Значение формы (<input>/<textarea>) и Canvas 2D (<canvas>)
+  // Значение формы (<input>/<textarea>), Canvas 2D (<canvas>) и декодированный растр (<img>)
   std::string inputValue;
   bool checked{false};
   Canvas2DContext* getContext2D();
+  int decodedImageWidth{0};
+  int decodedImageHeight{0};
+  std::vector<uint8_t> decodedImageRgba;
 
   std::unique_ptr<Node> cloneNode(bool deep) const override;
 

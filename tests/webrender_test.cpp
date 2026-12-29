@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "webrender/image_decoder.hpp"
 #include "webrender/renderer.hpp"
 #include "webrender/swgl.hpp"
 #include "webrender/webrender_api.hpp"
@@ -211,6 +212,111 @@ void TestTextImageHitTestPictureCacheAndPng() {
   EXPECT_TRUE(pngStr.find("IEND") != std::string::npos);
 }
 
+// 5. Декодеры изображений (PNG, GIF LZW, BMP 24/32, PPM P6/P3, SVG, data: URI)
+void TestImageDecoders() {
+  // 5.1 PNG round-trip: EncodePng -> DecodePng
+  webrender::swgl::Framebuffer srcFb(16, 12);
+  srcFb.clear(webrender::ColorF::fromU8(10, 20, 30, 255));
+  webrender::swgl::FillRect(srcFb, {2, 2, 10, 6},
+                            webrender::ColorF::fromU8(240, 120, 45, 255), {}, {});
+  auto pngBytes = webrender::swgl::EncodePng(srcFb);
+  auto decPng = webrender::image::DecodeImage(pngBytes.data(), pngBytes.size());
+  EXPECT_TRUE(decPng.has_value());
+  EXPECT_TRUE(decPng->valid());
+  EXPECT_EQ(static_cast<int>(decPng->format), static_cast<int>(webrender::image::ImageFormat::Png));
+  EXPECT_EQ(decPng->width, 16);
+  EXPECT_EQ(decPng->height, 12);
+  // Пиксель (5, 4) внутри оранжевого прямоугольника
+  size_t idx = (4 * 16 + 5) * 4;
+  EXPECT_EQ(decPng->rgba[idx + 0], 240);
+  EXPECT_EQ(decPng->rgba[idx + 1], 120);
+  EXPECT_EQ(decPng->rgba[idx + 2], 45);
+  EXPECT_EQ(decPng->rgba[idx + 3], 255);
+
+  // 5.2 BMP 24-bit bottom-up (2x2)
+  std::vector<uint8_t> bmp(54 + 16, 0);
+  bmp[0] = 'B'; bmp[1] = 'M';
+  bmp[10] = 54;  // dataOffset
+  bmp[14] = 40;  // DIB header size
+  bmp[18] = 2;   // width = 2
+  bmp[22] = 2;   // height = 2 (bottom-up)
+  bmp[26] = 1;   // planes
+  bmp[28] = 24;  // bpp
+  // Нижняя строка (y=1): 2 пикселя BGR + 2 байта padding -> stride=8
+  bmp[54 + 0] = 0; bmp[54 + 1] = 255; bmp[54 + 2] = 0;  // (0,1) зелёный
+  // Верхняя строка (y=0): offset 54+8=62
+  bmp[62 + 0] = 255; bmp[62 + 1] = 0; bmp[62 + 2] = 128;  // (0,0) BGR=(255,0,128) -> RGB=(128,0,255)
+  auto decBmp = webrender::image::DecodeBmp(bmp.data(), bmp.size());
+  EXPECT_TRUE(decBmp.has_value());
+  EXPECT_EQ(decBmp->width, 2);
+  EXPECT_EQ(decBmp->height, 2);
+  EXPECT_EQ(decBmp->rgba[0], 128);
+  EXPECT_EQ(decBmp->rgba[1], 0);
+  EXPECT_EQ(decBmp->rgba[2], 255);
+  EXPECT_EQ(decBmp->rgba[2 * 4 + 1], 255);
+
+  // 5.3 GIF89a (1x1 красный пиксель, стандартный валидный LZW-поток)
+  const uint8_t gif1x1[] = {
+      'G', 'I', 'F', '8', '9', 'a',
+      0x01, 0x00, 0x01, 0x00,  // 1x1
+      0x80, 0x00, 0x00,        // GCT 2 цвета
+      0xFF, 0x10, 0x20,        // цвет 0: (255, 16, 32)
+      0x00, 0x00, 0x00,        // цвет 1: чёрный
+      0x2C,                    // Image Descriptor
+      0x00, 0x00, 0x00, 0x00,  // left, top
+      0x01, 0x00, 0x01, 0x00,  // 1x1
+      0x00,                    // flags
+      0x02,                    // LZW minCodeSize = 2
+      0x02, 0x44, 0x01,        // sub-block: clear(4), code(0), eoi(5)
+      0x00,                    // block terminator
+      0x3B                     // trailer
+  };
+  auto decGif = webrender::image::DecodeImage(gif1x1, sizeof(gif1x1));
+  EXPECT_TRUE(decGif.has_value());
+  EXPECT_EQ(decGif->width, 1);
+  EXPECT_EQ(decGif->height, 1);
+  EXPECT_EQ(decGif->rgba[0], 255);
+  EXPECT_EQ(decGif->rgba[1], 16);
+  EXPECT_EQ(decGif->rgba[2], 32);
+  EXPECT_EQ(decGif->rgba[3], 255);
+
+  // 5.4 PPM P6 (через EncodePpm) и P3 ASCII
+  auto ppmBytes = webrender::swgl::EncodePpm(srcFb);
+  auto decPpm6 = webrender::image::DecodePpm(ppmBytes.data(), ppmBytes.size());
+  EXPECT_TRUE(decPpm6.has_value());
+  EXPECT_EQ(decPpm6->width, 16);
+  EXPECT_EQ(decPpm6->rgba[idx + 0], 240);
+
+  const std::string ppm3 = "P3\n2 1\n255\n255 0 0  0 0 255\n";
+  auto decPpm3 = webrender::image::DecodeImage(ppm3);
+  EXPECT_TRUE(decPpm3.has_value());
+  EXPECT_EQ(decPpm3->width, 2);
+  EXPECT_EQ(decPpm3->rgba[0], 255);
+  EXPECT_EQ(decPpm3->rgba[6], 255);
+
+  // 5.5 SVG (<rect>, <circle>, <ellipse>, <line>) + data: URI
+  std::string svgUri =
+      "data:image/svg+xml,"
+      "<svg width=\"40\" height=\"40\">"
+      "<rect rx=\"0\" x=\"0\" y=\"0\" width=\"40\" height=\"40\" fill=\"#00aa44\"/>"
+      "<circle cx=\"20\" cy=\"20\" r=\"10\" fill=\"#ff0000\"/>"
+      "</svg>";
+  auto decSvg = webrender::image::DecodeDataUri(svgUri);
+  EXPECT_TRUE(decSvg.has_value());
+  EXPECT_EQ(decSvg->width, 40);
+  EXPECT_EQ(decSvg->height, 40);
+  // Угол (2, 2) зелёный (#00aa44)
+  size_t cornerIdx = (2 * 40 + 2) * 4;
+  EXPECT_EQ(decSvg->rgba[cornerIdx + 0], 0);
+  EXPECT_EQ(decSvg->rgba[cornerIdx + 1], 0xaa);
+  EXPECT_EQ(decSvg->rgba[cornerIdx + 2], 0x44);
+  // Центр (20, 20) красный (#ff0000)
+  size_t centerIdx = (20 * 40 + 20) * 4;
+  EXPECT_EQ(decSvg->rgba[centerIdx + 0], 255);
+  EXPECT_EQ(decSvg->rgba[centerIdx + 1], 0);
+  EXPECT_EQ(decSvg->rgba[centerIdx + 2], 0);
+}
+
 }  // namespace
 
 int main() {
@@ -218,6 +324,7 @@ int main() {
   TestGradientsBordersAndShadow();
   TestStackingContextFiltersAndBlend();
   TestTextImageHitTestPictureCacheAndPng();
+  TestImageDecoders();
 
   std::cout << "[webrender_test] Passed: " << gPassed << ", Failed: " << gFailed
             << "\n";

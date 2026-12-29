@@ -3,6 +3,7 @@
 add_library(webrender STATIC
     swgl.cpp
     renderer.cpp
+    image_decoder.cpp
 )
 
 target_include_directories(webrender

@@ -895,17 +895,28 @@ bool SavePng(const Framebuffer& fb, const std::string& path) {
   return ofs.good();
 }
 
+std::vector<uint8_t> EncodePpm(const Framebuffer& fb) {
+  std::string hdr =
+      "P6\n" + std::to_string(fb.width()) + " " + std::to_string(fb.height()) + "\n255\n";
+  size_t count = static_cast<size_t>(fb.width()) * static_cast<size_t>(fb.height());
+  std::vector<uint8_t> out;
+  out.reserve(hdr.size() + count * 3);
+  out.insert(out.end(), hdr.begin(), hdr.end());
+  const uint8_t* p = fb.data();
+  for (size_t i = 0; i < count; ++i) {
+    out.push_back(p[i * 4 + 0]);
+    out.push_back(p[i * 4 + 1]);
+    out.push_back(p[i * 4 + 2]);
+  }
+  return out;
+}
+
 bool SavePpm(const Framebuffer& fb, const std::string& path) {
+  auto bytes = EncodePpm(fb);
   std::ofstream ofs(path, std::ios::binary);
   if (!ofs) return false;
-  ofs << "P6\n" << fb.width() << " " << fb.height() << "\n255\n";
-  const uint8_t* p = fb.data();
-  size_t count = static_cast<size_t>(fb.width()) * static_cast<size_t>(fb.height());
-  for (size_t i = 0; i < count; ++i) {
-    ofs.put(static_cast<char>(p[i * 4 + 0]));
-    ofs.put(static_cast<char>(p[i * 4 + 1]));
-    ofs.put(static_cast<char>(p[i * 4 + 2]));
-  }
+  ofs.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
   return ofs.good();
 }
 

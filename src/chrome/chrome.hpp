@@ -231,6 +231,7 @@ class BrowserEngine {
   std::string ResolveRelativeUrl(std::string_view baseUrl, std::string_view rel) const;
   std::vector<std::string> FetchLinkedStylesheets(const dom::Document& doc,
                                                   std::string_view baseUrl);
+  bool FetchAndDecodeImages(BrowserTab& tab, std::string_view baseUrl);
 
   int mViewportW{1280};
   int mViewportH{720};
