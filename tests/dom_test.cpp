@@ -401,10 +401,10 @@ void TestDomStyloIntegration() {
   EXPECT_TRUE(hero != nullptr && title != nullptr);
 
   // inline style побеждает, стили из <style> применены, var(--brand) унаследован
-  EXPECT_TRUE(hero->computedStyle.display == style::values::computed::Display::Flex);
-  EXPECT_NEAR(hero->computedStyle.width, 400.0f, 0.5f);
-  EXPECT_NEAR(hero->computedStyle.padding_top, 10.0f, 0.5f);
-  EXPECT_NEAR(hero->computedStyle.padding_left, 20.0f, 0.5f);
+  EXPECT_TRUE(hero->computedStyle.display == style::values::specified::Display::Flex);
+  EXPECT_NEAR(hero->computedStyle.width.resolve(1280.0f), 400.0f, 0.5f);
+  EXPECT_NEAR(hero->computedStyle.padding.top, 10.0f, 0.5f);
+  EXPECT_NEAR(hero->computedStyle.padding.left, 20.0f, 0.5f);
   EXPECT_NEAR(hero->computedStyle.opacity, 0.5f, 0.01f);
   EXPECT_EQ(hero->computedStyle.background_color.r_u8(), 255);
   EXPECT_EQ(hero->computedStyle.background_color.g_u8(), 0);
