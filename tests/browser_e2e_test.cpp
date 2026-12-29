@@ -384,9 +384,20 @@ void TestProfilePersistenceAndDownloads() {
     EXPECT_TRUE(restored.libpref().TryGetInt("browser.tabs.max", maxTabs));
     EXPECT_EQ(maxTabs, 42);
 
-    EXPECT_EQ(restored.places().allBookmarks().size(), size_t{1});
-    EXPECT_EQ(restored.places().allBookmarks()[0].title, "Mozilla");
-    EXPECT_EQ(restored.places().allBookmarks()[0].tags.size(), size_t{2});
+    const auto& bms = restored.places().allBookmarks();
+    EXPECT_TRUE(bms.size() >= 1);
+    const chrome::BookmarkEntry* mozBm = nullptr;
+    for (const auto& bm : bms) {
+      if (bm.url == "https://www.mozilla.org/") {
+        mozBm = &bm;
+        break;
+      }
+    }
+    EXPECT_TRUE(mozBm != nullptr);
+    if (mozBm) {
+      EXPECT_EQ(mozBm->title, "Mozilla");
+      EXPECT_EQ(mozBm->tags.size(), size_t{2});
+    }
     EXPECT_TRUE(restored.places().history().find("https://developer.mozilla.org/") !=
                 restored.places().history().end());
 

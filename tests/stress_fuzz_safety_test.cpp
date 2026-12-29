@@ -262,8 +262,8 @@ void FuzzNetworkSecurityAndStorage() {
     std::string out;
     (void)cd.Feed(rng.mutate("FFFFFFFFFFFF\r\nabc\r\n0\r\n\r\n", 4), out);
 
-    network::http::HpackDecoder hpack;
-    network::http::HpackDecoder::DecodeResult hres;
+    network::http::hpack::HpackDecoder hpack;
+    network::http::hpack::HpackDecoder::DecodeResult hres;
     std::string hp = rng.mutate("\x82\x86\x41\x8a\x08\x9d\x5c\x0b\x81\x70\xff\xff\xff\xff\xff", 4);
     (void)hpack.DecodeHeaderBlock(hp, hres);
 
