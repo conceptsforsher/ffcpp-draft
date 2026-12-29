@@ -104,16 +104,9 @@ constexpr std::array<uint32_t, 256> MakeCharClassTable() {
 constexpr std::array<uint32_t, 256> kCharClassTable = MakeCharClassTable();
 
 // Определяет, нужно ли процентно закодировать байт `c` при заданной маске.
+// Флаг EscAlwaysCopy в Gecko (nsEscape.cpp) влияет только на копирование
+// буфера результата, но не отменяет правила экранирования контекстов.
 inline bool NeedsEscaping(unsigned char c, uint32_t mask, bool nextIsHex) {
-  // EscAlwaysCopy копирует вход как есть, но управляющие символы и
-  // неэкранированный '%' всё равно обрабатываются по общим правилам Gecko.
-  if (mask & EscAlwaysCopy) {
-    if (IsAsciiControl(c)) {
-      return !(mask & EscSkipControl);
-    }
-    return false;
-  }
-
   // Управляющие символы всегда экранируются, если не задан EscSkipControl.
   if (IsAsciiControl(c)) {
     return !(mask & EscSkipControl);
@@ -200,7 +193,7 @@ void EscapeURL(std::string_view str, uint32_t mask, std::string& out) {
 
     // Если не задан EscForced и перед нами корректное %XX-кодирование,
     // копируем три байта без повторного экранирования.
-    if (c == '%' && !(mask & EscForced) && !(mask & EscAlwaysCopy) &&
+    if (c == '%' && !(mask & EscForced) &&
         i + 2 < len && IsHexDigit(static_cast<unsigned char>(str[i + 1])) &&
         IsHexDigit(static_cast<unsigned char>(str[i + 2]))) {
       out.append(str.substr(i, 3));

@@ -176,17 +176,21 @@ inline uint64_t Fnv1a64(const void* aData, size_t aLength,
   return Fnv1a64(reinterpret_cast<const uint8_t*>(aData), aLength, aSeed);
 }
 
+inline uint64_t Fnv1a64(const char* aData, size_t aLength,
+                        uint64_t aSeed = kFnvOffsetBasis64) noexcept {
+  return Fnv1a64(reinterpret_cast<const uint8_t*>(aData), aLength, aSeed);
+}
+
 inline uint64_t Fnv1a64(std::string_view aStr,
                         uint64_t aSeed = kFnvOffsetBasis64) noexcept {
   return Fnv1a64(aStr.data(), aStr.size(), aSeed);
 }
 
-inline uint64_t Fnv1a64(const char* aStr,
-                        uint64_t aSeed = kFnvOffsetBasis64) noexcept {
+inline uint64_t Fnv1a64(const char* aStr) noexcept {
   if (aStr == nullptr) {
-    return aSeed;
+    return kFnvOffsetBasis64;
   }
-  return Fnv1a64(aStr, std::strlen(aStr), aSeed);
+  return Fnv1a64(aStr, std::strlen(aStr), kFnvOffsetBasis64);
 }
 
 }  // namespace platform

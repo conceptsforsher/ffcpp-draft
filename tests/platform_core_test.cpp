@@ -638,13 +638,13 @@ void TestLocale() {
     CHECK(Locale::Parse("zh-Hans-TW")->MatchScore(*zh_hant) == 0);
   }
 
-  // Согласование языков: предпочтение точного совпадения региону и fallback.
+  // Согласование языков: порядок запрошенных локалей, предпочтение точного региона и fallback.
   auto res = NegotiateLanguages({"fr-CA", "en-GB", "de"}, {"fr-FR", "fr-CA", "de-DE", "en-US"});
   CHECK(res.size() == 3u);
   if (res.size() == 3u) {
     CHECK(res[0] == "fr-CA");
-    CHECK(res[1] == "de-DE");
-    CHECK(res[2] == "en-US");
+    CHECK(res[1] == "en-US");
+    CHECK(res[2] == "de-DE");
   }
 
   // Согласование с дефолтом при отсутствии совпадений.
