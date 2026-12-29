@@ -10,6 +10,11 @@ add_library(network STATIC
     http/http2.cpp
     http/http_client.cpp
     websocket/websocket.cpp
+    cookie/cookie_service.cpp
+    dns/dns_resolver.cpp
+    cache/http_cache.cpp
+    quic/neqo_quic.cpp
+    quic/neqo_qpack.cpp
 )
 target_include_directories(network PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(network PUBLIC ffcpp_warnings Threads::Threads)

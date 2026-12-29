@@ -75,7 +75,9 @@ def scan_file(path: str) -> list[str]:
         issues.append(f"{rel}: маркеры заглушек в строках {stub_lines[:10]}")
 
     # Проверка аномального дублирования (исключая подлинные статические таблицы данных)
-    hex_table_re = re.compile(r"^(?:0x[0-9a-fA-F<N>]+|\{|[0-9<N>uU,\s}\[\]\-\"\'\.]+)+$")
+    hex_table_re = re.compile(
+        r"^(?:(?:0|<N>)x[0-9a-fA-F<N>]+|\{|[0-9a-fA-F<N>uU,\s}\[\]\-\"\'\.]+)+$"
+    )
     for norm, cnt in norm_lines.most_common(3):
         if (
             cnt >= 80
