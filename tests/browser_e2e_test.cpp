@@ -96,6 +96,13 @@ void TestFullEndToEndHttpBrowser() {
     return r;
   });
 
+  server.RegisterRoute("GET", "/api/info", [&](const network::http::HttpServerRequest&) {
+    network::http::HttpServerResponse r;
+    (void)r.headers.SetHeader("Content-Type", "application/json", false, HV::eVarietyResponse);
+    r.body = R"({"engine":"FirefoxCpp","status":"live"})";
+    return r;
+  });
+
   server.RegisterRoute("GET", "/page2", [&](const network::http::HttpServerRequest& req) {
     observedCookieOnPage2 = std::string(req.headers.PeekHeader(network::http::headers::Cookie));
     network::http::HttpServerResponse r;
@@ -206,6 +213,18 @@ void TestFullEndToEndHttpBrowser() {
   std::string a11yJson = tab->dumpAccessibilityTreeJson();
   EXPECT_TRUE(a11yJson.find("\"role\":\"heading\"") != std::string::npos);
   EXPECT_TRUE(a11yJson.find("\"name\":\"Launch\"") != std::string::npos);
+
+  // Шаг 8: Сквозной живой сетевой fetch('/api/info') через JS Promise -> Necko HttpClient -> DOM!
+  auto navApi = engine.navigate(base + "/index.html");
+  EXPECT_TRUE(navApi.ok);
+  auto fetchRes = engine.activeTab()->evalJs(
+      "fetch('/api/info')"
+      "  .then(r => r.json())"
+      "  .then(d => { document.getElementById('banner').textContent = d.engine + ':' + d.status; });",
+      true);
+  EXPECT_TRUE(fetchRes.ok);
+  EXPECT_EQ(engine.activeTab()->window().document().getElementById("banner")->textContent(),
+            "FirefoxCpp:live");
 
   server.Stop();
 }

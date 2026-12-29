@@ -6,6 +6,7 @@ add_library(js STATIC
     vm.cpp
     builtins.cpp
     dom_bridge.cpp
+    web_apis.cpp
 )
 
 target_include_directories(js
@@ -16,6 +17,7 @@ target_include_directories(js
 target_link_libraries(js
     PUBLIC
         dom
+        security
     PRIVATE
         ffcpp_warnings
 )

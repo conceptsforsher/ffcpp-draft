@@ -24,6 +24,7 @@
 
 namespace webrender::swgl {
 class Framebuffer;
+struct ClipRegion;
 }
 
 namespace webrender::fonts {
@@ -107,7 +108,7 @@ class FontEngine {
   // Отрисовка UTF-8 текста в SWGL Framebuffer с клиппингом и 8-битным сглаживанием.
   // Возвращает true, если отрисовка выполнена через FreeType2.
   bool drawText(swgl::Framebuffer& fb, const TextItem& item,
-                const std::vector<ClipRegion>& clips);
+                const std::vector<swgl::ClipRegion>& clips);
 
   size_t cacheSize() const noexcept { return mCacheMap.size(); }
   uint64_t cacheHits() const noexcept { return mCacheHits; }

@@ -336,6 +336,117 @@ void TestLiveDomScriptAndStylo() {
   EXPECT_NEAR(app->computedStyle.opacity, 0.75f, 0.01f);
 }
 
+// 7. Тест современных Web Platform API (URL, URLSearchParams, Headers,
+//    TextEncoder/TextDecoder, WebCrypto, AbortController, structuredClone,
+//    getComputedStyle, performance, navigator, location, fetch)
+void TestWebPlatformApis() {
+  dom::Window win;
+  win.setDocument(dom::ParseHtmlDocument(
+      "<!doctype html><html><head><style>#box { display: flex; opacity: 0.5; }</style></head>"
+      "<body><div id='box'>Hi</div></body></html>",
+      "https://example.org:8443/app/index.html?lang=ru#sec"));
+  style::Stylist stylist;
+  win.document().computeStyles(stylist, true);
+
+  js::Runtime rt;
+  js::DomBridge bridge(rt, win);
+
+  auto res = rt.evaluate(R"JS(
+    const u = new URL("/api/v2?a=1&b=hello+world#top", "https://mozilla.org:443/docs/");
+    u.searchParams.append("a", "2");
+    u.searchParams.set("c", "ok");
+
+    const enc = new TextEncoder();
+    const bytes = enc.encode("Firefox!");
+    const dec = new TextDecoder("utf-8");
+    const roundTrip = dec.decode(bytes);
+
+    const uuid = crypto.randomUUID();
+    const rnd = new Uint8Array(16);
+    crypto.getRandomValues(rnd);
+    let nonZero = 0;
+    for (let i = 0; i < rnd.length; i++) nonZero += rnd[i];
+
+    let shaHex = "";
+    crypto.subtle.digest("SHA-256", enc.encode("abc")).then(buf => {
+      let s = "";
+      for (let i = 0; i < buf.length; i++) {
+        let h = buf[i].toString(16);
+        s += (h.length < 2 ? "0" + h : h);
+      }
+      shaHex = s;
+    });
+
+    const ac = new AbortController();
+    let abortedSeen = false;
+    ac.signal.addEventListener("abort", () => { abortedSeen = true; });
+    ac.abort();
+
+    const orig = { a: 1, nested: [2, 3] };
+    const copy = structuredClone(orig);
+    copy.nested[0] = 99;
+
+    const cs = getComputedStyle(document.getElementById("box"));
+    let fetchedText = "";
+    fetch("data:text/plain,HelloFetch").then(r => r.text()).then(t => { fetchedText = t; });
+
+    let microRan = false;
+    queueMicrotask(() => { microRan = true; });
+
+    ({
+      origin: u.origin,
+      pathname: u.pathname,
+      allA: u.searchParams.getAll("a").join(","),
+      bVal: u.searchParams.get("b"),
+      href: u.href,
+      roundTrip,
+      uuidLen: uuid.length,
+      nonZero,
+      aborted: ac.signal.aborted,
+      abortedSeen,
+      origNested0: orig.nested[0],
+      copyNested0: copy.nested[0],
+      display: cs.display,
+      opacity: cs.opacity,
+      perfNow: performance.now(),
+      uaHasFirefox: navigator.userAgent.indexOf("Firefox") >= 0,
+      locHost: location.hostname,
+      locHash: location.hash
+    });
+  )JS");
+  rt.drainMicrotasks();
+
+  EXPECT_TRUE(res.ok);
+  EXPECT_TRUE(res.value.isObject());
+  auto getS = [&](const char* k) { return res.value.objVal->get(k, &rt, res.value.objVal).toString(); };
+  auto getN = [&](const char* k) { return res.value.objVal->get(k, &rt, res.value.objVal).toNumber(); };
+  auto getB = [&](const char* k) { return res.value.objVal->get(k, &rt, res.value.objVal).toBoolean(); };
+
+  EXPECT_EQ(getS("origin"), "https://mozilla.org");
+  EXPECT_EQ(getS("pathname"), "/api/v2");
+  EXPECT_EQ(getS("allA"), "1,2");
+  EXPECT_EQ(getS("bVal"), "hello world");
+  EXPECT_EQ(getS("roundTrip"), "Firefox!");
+  EXPECT_EQ(getN("uuidLen"), 36.0);
+  EXPECT_TRUE(getN("nonZero") > 0.0);
+  EXPECT_TRUE(getB("aborted"));
+  EXPECT_TRUE(getB("abortedSeen"));
+  EXPECT_EQ(getN("origNested0"), 2.0);
+  EXPECT_EQ(getN("copyNested0"), 99.0);
+  EXPECT_EQ(getS("display"), "flex");
+  EXPECT_EQ(getS("opacity"), "0.5");
+  EXPECT_TRUE(getN("perfNow") >= 0.0);
+  EXPECT_TRUE(getB("uaHasFirefox"));
+  EXPECT_EQ(getS("locHost"), "example.org");
+  EXPECT_EQ(getS("locHash"), "#sec");
+
+  // Проверяем результаты микротасков: crypto.subtle.digest("SHA-256", "abc"), fetch() и queueMicrotask
+  auto checkAsync = rt.evaluate("shaHex + '|' + fetchedText + '|' + microRan");
+  EXPECT_TRUE(checkAsync.ok);
+  EXPECT_EQ(checkAsync.value.toString(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|HelloFetch|true");
+}
+
 }  // namespace
 
 int main() {
@@ -345,6 +456,7 @@ int main() {
   TestStandardLibrary();
   TestAsyncPromisesTimersAndGc();
   TestLiveDomScriptAndStylo();
+  TestWebPlatformApis();
 
   std::cout << "[js_test] Passed: " << gPassed << ", Failed: " << gFailed
             << "\n";

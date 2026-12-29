@@ -150,6 +150,7 @@ class BrowserTab {
   std::string title() const { return mWindow.document().title(); }
 
   void resize(int width, int height);
+  void setFetchHandler(js::FetchHandler handler);
   void loadHtml(std::string_view html, std::string_view url,
                 const std::vector<std::string>& extraCss = {},
                 bool executeScripts = true,
@@ -198,6 +199,7 @@ class BrowserTab {
   layout::PresShell mPresShell;
   compositor::CompositorBridge mCompositor;
   security::csp::CspContext mCsp;
+  js::FetchHandler mFetchHandler;
 };
 
 class BrowserEngine {
@@ -239,6 +241,7 @@ class BrowserEngine {
 
  private:
   std::string ResolveRelativeUrl(std::string_view baseUrl, std::string_view rel) const;
+  js::FetchResponse HandleJsFetch(BrowserTab& tab, const js::FetchRequest& req);
   std::vector<std::string> FetchLinkedStylesheets(
       const dom::Document& doc, std::string_view baseUrl,
       const security::csp::CspContext* csp = nullptr);

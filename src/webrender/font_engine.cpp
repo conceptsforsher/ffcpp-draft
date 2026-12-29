@@ -317,7 +317,7 @@ bool FontEngine::measureText(std::string_view utf8Text, float fontSize,
 }
 
 bool FontEngine::drawText(swgl::Framebuffer& fb, const TextItem& item,
-                          const std::vector<ClipRegion>& clips) {
+                          const std::vector<swgl::ClipRegion>& clips) {
   if (!hasFreeTypeFace()) return false;
   if (item.text.empty() || item.color.a <= 0.0f) return true;
 

@@ -133,6 +133,8 @@ void DomBridge::InstallWindowBindings() {
         (void)this;
         return Value::Object(obj);
       })));
+
+  InstallWebPlatformApis();
 }
 
 JsObject* DomBridge::BuildDocumentObject() {

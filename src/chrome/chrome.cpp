@@ -228,6 +228,13 @@ void BrowserTab::resize(int width, int height) {
   updateAndRender();
 }
 
+void BrowserTab::setFetchHandler(js::FetchHandler handler) {
+  mFetchHandler = std::move(handler);
+  if (mDomBridge) {
+    mDomBridge->setFetchHandler(mFetchHandler);
+  }
+}
+
 void BrowserTab::loadHtml(std::string_view html, std::string_view url,
                           const std::vector<std::string>& extraCss,
                           bool executeScripts,
@@ -251,6 +258,9 @@ void BrowserTab::loadHtml(std::string_view html, std::string_view url,
 
   mJsRuntime = std::make_unique<js::Runtime>();
   mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
+  if (mFetchHandler) {
+    mDomBridge->setFetchHandler(mFetchHandler);
+  }
   if (executeScripts) {
     if (!mCsp.hasPolicies()) {
       mDomBridge->executeDocumentScripts(true);
@@ -443,6 +453,9 @@ BrowserEngine::BrowserEngine(int viewportW, int viewportH)
 BrowserTab* BrowserEngine::openTab(std::string_view initialUrl) {
   auto tab = std::make_unique<BrowserTab>(mNextTabId++, mViewportW, mViewportH);
   BrowserTab* raw = tab.get();
+  raw->setFetchHandler([this, raw](const js::FetchRequest& req) {
+    return HandleJsFetch(*raw, req);
+  });
   mTabs.push_back(std::move(tab));
   mActiveIdx = mTabs.size() - 1;
   if (!initialUrl.empty()) {
@@ -502,6 +515,99 @@ std::string BrowserEngine::ResolveRelativeUrl(std::string_view baseUrl,
   auto slash = path.rfind('/');
   std::string dir = (slash == std::string::npos) ? "/" : path.substr(0, slash + 1);
   return origin + dir + std::string(rel);
+}
+
+js::FetchResponse BrowserEngine::HandleJsFetch(BrowserTab& tab,
+                                               const js::FetchRequest& req) {
+  js::FetchResponse out;
+  std::string baseUrl = tab.url();
+  std::string fullUrl = ResolveRelativeUrl(baseUrl, req.url);
+  out.url = fullUrl;
+
+  // 1. Проверка Mixed Content, CSP connect-src и Tracking Protection
+  security::Origin docOrigin = security::Origin::fromUrl(baseUrl);
+  const auto& csp = tab.csp();
+  auto mc = security::MixedContentBlocker::check(
+      docOrigin, fullUrl, security::ResourceType::Connect,
+      csp.upgradeInsecureRequests(), csp.blockAllMixedContent());
+  if (mc.action == security::MixedContentAction::Block) {
+    out.error = mc.reason;
+    return out;
+  }
+  if (mc.action == security::MixedContentAction::UpgradeToHttps) {
+    fullUrl = mc.upgradedUrl;
+    out.url = fullUrl;
+  }
+  if (csp.hasPolicies() &&
+      !csp.allowsLoad(security::ResourceType::Connect, fullUrl)) {
+    out.error = "Blocked by Content Security Policy (connect-src)";
+    return out;
+  }
+  if (mTracking.shouldBlock(fullUrl, ExtractHost(baseUrl))) {
+    mNetworkLog.push_back({req.method, fullUrl, 0, 0, false, true, 0.0});
+    out.error = "Blocked by Tracking Protection";
+    return out;
+  }
+
+  // 2. Формируем реальный HTTP-запрос через Necko HttpClient (с CookieService)
+  network::http::HttpClientRequest hreq;
+  hreq.method = req.method.empty() ? "GET" : req.method;
+  hreq.url = fullUrl;
+  hreq.body = req.body;
+  using HV = network::http::HttpHeaderArray::HeaderVariety;
+  for (const auto& [k, v] : req.headers) {
+    (void)hreq.headers.SetHeader(k, v, false, HV::eVarietyRequestOverride);
+  }
+  std::string host = ExtractHost(fullUrl);
+  std::string path = ExtractPath(fullUrl);
+  bool isHttps = (fullUrl.rfind("https://", 0) == 0);
+  int64_t nowSec = NowEpochSec();
+  std::string cookieHdr =
+      mCookies.GetCookieHeader(host, path, isHttps, true, true, nowSec);
+  if (!cookieHdr.empty()) {
+    (void)hreq.headers.SetHeader("Cookie", cookieHdr, false, HV::eVarietyRequestOverride);
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  auto hresp = mHttpClient.Send(hreq);
+  double elapsedMs = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+  mNetworkLog.push_back({hreq.method, fullUrl, hresp.statusCode,
+                         hresp.body.size(), false, false, elapsedMs});
+  if (!hresp.ok) {
+    out.error = hresp.error;
+    return out;
+  }
+
+  std::vector<std::pair<std::string, std::string>> respHdrs;
+  for (const auto& entry : hresp.headers.Entries()) {
+    std::string hn = entry.header.str();
+    respHdrs.emplace_back(hn, entry.value);
+    if (ToLowerAscii(hn) == "set-cookie") {
+      mCookies.SetCookieFromHeader(host, path, isHttps, entry.value, nowSec);
+    }
+  }
+
+  // 3. Проверка CORS при кросс-доменном запросе
+  security::CorsRequestInfo corsReq;
+  corsReq.requestOrigin = docOrigin;
+  corsReq.targetUrl = fullUrl;
+  corsReq.method = hreq.method;
+  corsReq.headers = req.headers;
+  auto corsCheck = security::ValidateCorsResponse(corsReq, respHdrs);
+  if (!corsCheck.allowed) {
+    out.error = "CORS error: " + corsCheck.error;
+    return out;
+  }
+
+  out.ok = (hresp.statusCode >= 200 && hresp.statusCode <= 299);
+  out.status = hresp.statusCode;
+  out.statusText = hresp.head.StatusText();
+  out.url = hresp.finalUrl.empty() ? fullUrl : hresp.finalUrl;
+  out.headers = std::move(respHdrs);
+  out.body = std::move(hresp.body);
+  return out;
 }
 
 std::vector<std::string> BrowserEngine::FetchLinkedStylesheets(
