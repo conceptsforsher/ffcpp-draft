@@ -37,8 +37,21 @@ dom::Node* UnwrapNode(const Value& v) {
 }  // namespace
 
 DomBridge::DomBridge(Runtime& rt, dom::Window& window)
-    : mRt(rt), mWindow(window) {
+    : mRt(rt),
+      mWindow(window),
+      mIdbFactory(std::make_shared<storage::idb::IdbFactory>()) {
   InstallWindowBindings();
+}
+
+DomBridge::~DomBridge() {
+  // Гарантированно отключаем всех MutationObserver перед уничтожением моста
+  for (auto& obs : mOwnedObservers) {
+    if (obs) {
+      obs->setOnEnqueue(nullptr);
+      obs->disconnect();
+    }
+  }
+  mOwnedObservers.clear();
 }
 
 void DomBridge::InstallWindowBindings() {
@@ -149,6 +162,7 @@ JsObject* DomBridge::BuildDocumentObject() {
     if (key == "documentElement") return Value::Object(wrapElement(doc.documentElement()));
     if (key == "head") return Value::Object(wrapElement(doc.head()));
     if (key == "body") return Value::Object(wrapElement(doc.body()));
+    if (key == "activeElement") return Value::Object(wrapElement(doc.activeElement()));
     return std::nullopt;
   };
   docObj->hostSetter = [this](Runtime&, const std::string& key, const Value& v) -> bool {
@@ -637,6 +651,16 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
   defElFn("click", [el](Runtime&, Value, const std::vector<Value>&) {
     dom::Event ev("click", true, true);
     el->dispatchEvent(ev);
+    return Value::Undefined();
+  });
+  defElFn("focus", [this, el](Runtime&, Value, const std::vector<Value>&) {
+    mWindow.document().setFocusedElement(el);
+    return Value::Undefined();
+  });
+  defElFn("blur", [this, el](Runtime&, Value, const std::vector<Value>&) {
+    if (mWindow.document().activeElement() == el) {
+      mWindow.document().setFocusedElement(nullptr);
+    }
     return Value::Undefined();
   });
   defElFn("getContext", [this, el](Runtime&, Value, const std::vector<Value>& a) {

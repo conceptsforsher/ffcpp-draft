@@ -207,6 +207,10 @@ bool EventTarget::dispatchEvent(Event& event) {
 // MutationObserver
 //-----------------------------------------------------------------------------
 
+MutationObserver::~MutationObserver() {
+  disconnect();
+}
+
 void MutationObserver::observe(Node* target, MutationObserverInit options) {
   if (!target) return;
   for (auto& reg : mRegistrations) {
@@ -247,8 +251,24 @@ void MutationObserver::deliverPending() {
   if (mCallback) mCallback(recs);
 }
 
+void MutationObserver::detachDocument(Document* doc) {
+  if (!doc) return;
+  mRegistrations.erase(
+      std::remove_if(mRegistrations.begin(), mRegistrations.end(),
+                     [doc](const Registration& reg) {
+                       return reg.target == doc ||
+                              (reg.target && reg.target->ownerDocument() == doc);
+                     }),
+      mRegistrations.end());
+  mQueue.clear();
+}
+
 void MutationObserver::enqueue(MutationRecord rec) {
+  bool wasEmpty = mQueue.empty();
   mQueue.push_back(std::move(rec));
+  if (wasEmpty && mOnEnqueue) {
+    mOnEnqueue();
+  }
 }
 
 bool MutationObserver::matchesTarget(const Node* node,
@@ -859,6 +879,15 @@ std::unique_ptr<Node> Element::cloneNode(bool deep) const {
 //-----------------------------------------------------------------------------
 
 Document::Document() : Node(NodeType::Document, nullptr) {}
+
+Document::~Document() {
+  // Безопасно отсоединяем все живые MutationObserver перед освобождением дерева узлов
+  auto observers = std::move(mObservers);
+  mObservers.clear();
+  for (MutationObserver* obs : observers) {
+    if (obs) obs->detachDocument(this);
+  }
+}
 
 std::unique_ptr<Node> Document::cloneNode(bool deep) const {
   auto d = std::make_unique<Document>();

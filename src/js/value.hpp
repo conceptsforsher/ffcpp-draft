@@ -191,6 +191,7 @@ enum class ObjectKind : uint8_t {
   Error,
   Promise,
   TypedArray,
+  Proxy,
   Host,
 };
 
@@ -202,7 +203,12 @@ enum class PromiseState : uint8_t {
 
 enum class TypedArrayKind : uint8_t {
   Uint8 = 0,
+  Int8,
+  Uint8Clamped,
+  Int16,
+  Uint16,
   Int32,
+  Uint32,
   Float32,
   Float64,
 };
@@ -219,9 +225,9 @@ class JsObject : public GcCell {
   bool isFrozen() const noexcept { return mFrozen; }
   void freeze() noexcept { mFrozen = true; }
 
-  // Работа со свойствами (включая цепочку прототипов и аксессоры get/set).
+  // Работа со свойствами (включая цепочку прототипов, Proxy traps и аксессоры get/set).
   bool hasOwn(const std::string& key) const;
-  bool hasProperty(const std::string& key) const;
+  bool hasProperty(const std::string& key, Runtime* rt = nullptr) const;
   PropertyDescriptor* getOwnDescriptor(const std::string& key);
   const PropertyDescriptor* getOwnDescriptor(const std::string& key) const;
 
@@ -235,10 +241,10 @@ class JsObject : public GcCell {
   void defineAccessor(const std::string& key, JsObject* getter,
                       JsObject* setter, bool enumerable = true,
                       bool configurable = true);
-  bool deleteProperty(const std::string& key);
+  bool deleteProperty(const std::string& key, Runtime* rt = nullptr);
 
   std::vector<std::string> ownEnumerableKeys() const;
-  std::vector<std::string> ownKeys() const;
+  std::vector<std::string> ownKeys(Runtime* rt = nullptr) const;
 
   // Хранилище массива (быстрый плотный путь для ObjectKind::Array)
   std::vector<Value> elements;
@@ -280,6 +286,10 @@ class JsObject : public GcCell {
   // Данные для TypedArray
   TypedArrayKind typedArrayKind{TypedArrayKind::Uint8};
   std::vector<uint8_t> rawBytes;
+
+  // Данные для ES6 Proxy
+  JsObject* proxyTarget{nullptr};
+  JsObject* proxyHandler{nullptr};
 
   // Данные для HostObject (привязка DOM-узлов и WebIDL-объектов)
   void* hostPtr{nullptr};

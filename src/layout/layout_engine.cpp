@@ -671,8 +671,11 @@ void PresShell::LayoutFlex(LayoutBox& box, float containingW, float containingH,
     } else {
       // Временная раскладка для получения естественного размера
       LayoutBlock(*it, box.contentBox.width, containingH, contentX, contentY);
-      if (it->kind == BoxKind::Text) {
-        basis = isRow ? it->contentBox.width : it->contentBox.height;
+      if (it->kind == BoxKind::Text || it->kind == BoxKind::Image ||
+          it->kind == BoxKind::Canvas || it->kind == BoxKind::FormControl ||
+          it->kind == BoxKind::HorizontalRule) {
+        Rect bb = it->borderBox();
+        basis = isRow ? bb.width : bb.height;
       } else {
         float naturalW = 0.0f;
         for (const auto& gc : it->children) {

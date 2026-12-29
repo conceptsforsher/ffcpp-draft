@@ -147,11 +147,26 @@ void Runtime::InitBuiltins() {
               return Value::Bool(self.objVal->hasOwn(a[0].toString()));
             });
   defMethod(mObjectProto, "toString",
-            [](Runtime&, Value self, const std::vector<Value>&) {
+            [](Runtime& rt, Value self, const std::vector<Value>&) {
               if (self.isUndefined()) return Value::String("[object Undefined]");
               if (self.isNull()) return Value::String("[object Null]");
-              if (self.isObject() && self.objVal->kind() == ObjectKind::Array) {
-                return Value::String("[object Array]");
+              if (self.isObject()) {
+                Value tag = self.objVal->get("Symbol(Symbol.toStringTag)", &rt, self.objVal);
+                if (tag.isString() && !tag.strVal.empty()) {
+                  return Value::String("[object " + tag.strVal + "]");
+                }
+                if (self.objVal->kind() == ObjectKind::Array) {
+                  return Value::String("[object Array]");
+                }
+                if (self.objVal->kind() == ObjectKind::Map) {
+                  return Value::String("[object Map]");
+                }
+                if (self.objVal->kind() == ObjectKind::Set) {
+                  return Value::String("[object Set]");
+                }
+                if (self.objVal->kind() == ObjectKind::Promise) {
+                  return Value::String("[object Promise]");
+                }
               }
               return Value::String(self.toString());
             });
@@ -231,6 +246,50 @@ void Runtime::InitBuiltins() {
   defMethod(objectCtor, "freeze", [](Runtime&, Value, const std::vector<Value>& a) {
     if (!a.empty() && a[0].isObject()) a[0].objVal->freeze();
     return a.empty() ? Value::Undefined() : a[0];
+  });
+  defMethod(objectCtor, "isFrozen", [](Runtime&, Value, const std::vector<Value>& a) {
+    return Value::Bool(a.empty() || !a[0].isObject() || a[0].objVal->isFrozen());
+  });
+  defMethod(objectCtor, "getOwnPropertyNames", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    std::vector<Value> out;
+    if (!a.empty() && a[0].isObject()) {
+      for (const auto& k : a[0].objVal->ownKeys(&rt)) out.push_back(Value::String(k));
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+  defMethod(objectCtor, "getOwnPropertyDescriptor", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 2 || !a[0].isObject()) return Value::Undefined();
+    const auto* d = a[0].objVal->getOwnDescriptor(a[1].toString());
+    if (!d) return Value::Undefined();
+    JsObject* res = rt.newObject();
+    if (d->isAccessor) {
+      res->defineData("get", d->getter ? Value::Object(d->getter) : Value::Undefined());
+      res->defineData("set", d->setter ? Value::Object(d->setter) : Value::Undefined());
+    } else {
+      res->defineData("value", d->value);
+      res->defineData("writable", Value::Bool(d->writable));
+    }
+    res->defineData("enumerable", Value::Bool(d->enumerable));
+    res->defineData("configurable", Value::Bool(d->configurable));
+    return Value::Object(res);
+  });
+  defMethod(objectCtor, "groupBy", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    JsObject* groups = rt.newObject();
+    if (a.size() >= 2 && a[1].isCallable()) {
+      auto items = rt.iterateToVector(a[0]);
+      for (size_t i = 0; i < items.size(); ++i) {
+        std::string key = rt.call(a[1], Value::Undefined(),
+                                  {items[i], Value::Number(static_cast<double>(i))})
+                              .toString();
+        Value bucket = groups->get(key, &rt, groups);
+        if (!bucket.isObject() || bucket.objVal->kind() != ObjectKind::Array) {
+          bucket = Value::Object(rt.newArray());
+          groups->defineData(key, bucket);
+        }
+        bucket.objVal->elements.push_back(items[i]);
+      }
+    }
+    return Value::Object(groups);
   });
   defMethod(objectCtor, "is", [](Runtime&, Value, const std::vector<Value>& a) {
     Value x = a.size() > 0 ? a[0] : Value::Undefined();
@@ -542,6 +601,136 @@ void Runtime::InitBuiltins() {
     if (self.isObject()) flatten(flatten, self.objVal->elements, depth);
     return Value::Object(rt.newArray(std::move(out)));
   });
+  defMethod(mArrayProto, "flatMap", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    std::vector<Value> out;
+    if (self.isObject() && !a.empty() && a[0].isCallable()) {
+      auto snap = self.objVal->elements;
+      for (size_t i = 0; i < snap.size(); ++i) {
+        Value mapped = rt.call(a[0], Value::Undefined(),
+                               {snap[i], Value::Number(static_cast<double>(i)), self});
+        if (mapped.isObject() && mapped.objVal->kind() == ObjectKind::Array) {
+          out.insert(out.end(), mapped.objVal->elements.begin(), mapped.objVal->elements.end());
+        } else {
+          out.push_back(std::move(mapped));
+        }
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+  defMethod(mArrayProto, "findLast", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (self.isObject() && !a.empty() && a[0].isCallable()) {
+      auto snap = self.objVal->elements;
+      for (size_t i = snap.size(); i > 0; --i) {
+        if (rt.call(a[0], Value::Undefined(),
+                    {snap[i - 1], Value::Number(static_cast<double>(i - 1)), self})
+                .toBoolean()) {
+          return snap[i - 1];
+        }
+      }
+    }
+    return Value::Undefined();
+  });
+  defMethod(mArrayProto, "findLastIndex", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (self.isObject() && !a.empty() && a[0].isCallable()) {
+      auto snap = self.objVal->elements;
+      for (size_t i = snap.size(); i > 0; --i) {
+        if (rt.call(a[0], Value::Undefined(),
+                    {snap[i - 1], Value::Number(static_cast<double>(i - 1)), self})
+                .toBoolean()) {
+          return Value::Number(static_cast<double>(i - 1));
+        }
+      }
+    }
+    return Value::Number(-1);
+  });
+  defMethod(mArrayProto, "lastIndexOf", [](Runtime&, Value self, const std::vector<Value>& a) {
+    if (!self.isObject() || a.empty()) return Value::Number(-1);
+    const auto& el = self.objVal->elements;
+    if (el.empty()) return Value::Number(-1);
+    int64_t from = (a.size() > 1) ? std::min<int64_t>(a[1].toInt32(), static_cast<int64_t>(el.size()) - 1)
+                                  : static_cast<int64_t>(el.size()) - 1;
+    if (from < 0) from += static_cast<int64_t>(el.size());
+    for (int64_t i = from; i >= 0; --i) {
+      if (Value::strictEquals(el[static_cast<size_t>(i)], a[0])) {
+        return Value::Number(static_cast<double>(i));
+      }
+    }
+    return Value::Number(-1);
+  });
+  defMethod(mArrayProto, "reduceRight", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (!self.isObject() || a.empty()) rt.throwError("TypeError", "Array.reduceRight requires callback");
+    const auto& el = self.objVal->elements;
+    int64_t idx = static_cast<int64_t>(el.size()) - 1;
+    Value acc;
+    if (a.size() >= 2) {
+      acc = a[1];
+    } else {
+      if (el.empty()) rt.throwError("TypeError", "Reduce of empty array with no initial value");
+      acc = el[static_cast<size_t>(idx--)];
+    }
+    for (; idx >= 0; --idx) {
+      acc = rt.call(a[0], Value::Undefined(),
+                    {acc, el[static_cast<size_t>(idx)], Value::Number(static_cast<double>(idx)), self});
+    }
+    return acc;
+  });
+  // ES2023 Change Array by Copy: toReversed(), toSorted(), toSpliced(), with()
+  defMethod(mArrayProto, "toReversed", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    std::vector<Value> copy = self.isObject() ? self.objVal->elements : std::vector<Value>{};
+    std::reverse(copy.begin(), copy.end());
+    return Value::Object(rt.newArray(std::move(copy)));
+  });
+  defMethod(mArrayProto, "toSorted", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    std::vector<Value> copy = self.isObject() ? self.objVal->elements : std::vector<Value>{};
+    bool hasCmp = (!a.empty() && a[0].isCallable());
+    std::stable_sort(copy.begin(), copy.end(), [&](const Value& x, const Value& y) {
+      if (hasCmp) return rt.call(a[0], Value::Undefined(), {x, y}).toNumber() < 0.0;
+      return x.toString() < y.toString();
+    });
+    return Value::Object(rt.newArray(std::move(copy)));
+  });
+  defMethod(mArrayProto, "toSpliced", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    std::vector<Value> copy = self.isObject() ? self.objVal->elements : std::vector<Value>{};
+    int32_t start = a.empty() ? 0 : ClampIndex(a[0].toNumber(), copy.size());
+    int32_t delCount =
+        (a.size() < 2)
+            ? static_cast<int32_t>(copy.size()) - start
+            : std::clamp<int32_t>(a[1].toInt32(), 0, static_cast<int32_t>(copy.size()) - start);
+    copy.erase(copy.begin() + start, copy.begin() + start + delCount);
+    if (a.size() > 2) copy.insert(copy.begin() + start, a.begin() + 2, a.end());
+    return Value::Object(rt.newArray(std::move(copy)));
+  });
+  defMethod(mArrayProto, "with", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    std::vector<Value> copy = self.isObject() ? self.objVal->elements : std::vector<Value>{};
+    int64_t n = static_cast<int64_t>(copy.size());
+    int64_t idx = a.empty() ? 0 : a[0].toInt32();
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) rt.throwError("RangeError", "Invalid index in Array.prototype.with");
+    copy[static_cast<size_t>(idx)] = a.size() > 1 ? a[1] : Value::Undefined();
+    return Value::Object(rt.newArray(std::move(copy)));
+  });
+  defMethod(mArrayProto, "keys", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    std::vector<Value> out;
+    if (self.isObject()) {
+      for (size_t i = 0; i < self.objVal->elements.size(); ++i) {
+        out.push_back(Value::Number(static_cast<double>(i)));
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+  defMethod(mArrayProto, "values", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    return Value::Object(rt.newArray(self.isObject() ? self.objVal->elements : std::vector<Value>{}));
+  });
+  defMethod(mArrayProto, "entries", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    std::vector<Value> out;
+    if (self.isObject()) {
+      for (size_t i = 0; i < self.objVal->elements.size(); ++i) {
+        out.push_back(Value::Object(rt.newArray({Value::Number(static_cast<double>(i)),
+                                                 self.objVal->elements[i]})));
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
 
   JsObject* arrayCtor = newNativeFunction(
       "Array", [](Runtime& rt, Value, const std::vector<Value>& a) {
@@ -559,12 +748,13 @@ void Runtime::InitBuiltins() {
   defMethod(arrayCtor, "from", [](Runtime& rt, Value, const std::vector<Value>& a) {
     std::vector<Value> out;
     if (!a.empty()) {
-      if (a[0].isObject() && a[0].objVal->kind() == ObjectKind::Array) {
-        out = a[0].objVal->elements;
-      } else if (a[0].isObject() && a[0].objVal->kind() == ObjectKind::Set) {
-        out = a[0].objVal->setEntries;
-      } else if (a[0].isString()) {
-        for (char c : a[0].strVal) out.push_back(Value::String(std::string(1, c)));
+      out = rt.iterateToVector(a[0]);
+      if (out.empty() && a[0].isObject()) {
+        // Поддержка array-like объектов ({ length: N, 0: ... })
+        size_t len = a[0].objVal->get("length", &rt, a[0].objVal).toUint32();
+        for (size_t i = 0; i < len && i < 65536; ++i) {
+          out.push_back(a[0].objVal->get(std::to_string(i), &rt, a[0].objVal));
+        }
       }
       if (a.size() > 1 && a[1].isCallable()) {
         for (size_t i = 0; i < out.size(); ++i) {
@@ -659,6 +849,41 @@ void Runtime::InitBuiltins() {
     size_t r = s.size();
     while (r > l && std::isspace(static_cast<unsigned char>(s[r - 1]))) --r;
     return Value::String(s.substr(l, r - l));
+  });
+  defMethod(mStringProto, "trimStart", [](Runtime&, Value self, const std::vector<Value>&) {
+    std::string s = self.toString();
+    size_t l = 0;
+    while (l < s.size() && std::isspace(static_cast<unsigned char>(s[l]))) ++l;
+    return Value::String(s.substr(l));
+  });
+  defMethod(mStringProto, "trimEnd", [](Runtime&, Value self, const std::vector<Value>&) {
+    std::string s = self.toString();
+    size_t r = s.size();
+    while (r > 0 && std::isspace(static_cast<unsigned char>(s[r - 1]))) --r;
+    return Value::String(s.substr(0, r));
+  });
+  defMethod(mStringProto, "at", [](Runtime&, Value self, const std::vector<Value>& a) {
+    std::string s = self.toString();
+    int64_t n = static_cast<int64_t>(s.size());
+    int64_t i = a.empty() ? 0 : a[0].toInt32();
+    if (i < 0) i += n;
+    if (i < 0 || i >= n) return Value::Undefined();
+    return Value::String(std::string(1, s[static_cast<size_t>(i)]));
+  });
+  defMethod(mStringProto, "concat", [](Runtime&, Value self, const std::vector<Value>& a) {
+    std::string out = self.toString();
+    for (const auto& v : a) out.append(v.toString());
+    return Value::String(std::move(out));
+  });
+  defMethod(mStringProto, "search", [](Runtime&, Value self, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Number(0);
+    std::string s = self.toString();
+    std::regex rx = (a[0].isObject() && a[0].objVal->kind() == ObjectKind::RegExp)
+                        ? BuildStdRegex(*a[0].objVal)
+                        : std::regex(a[0].toString());
+    std::smatch m;
+    return std::regex_search(s, m, rx) ? Value::Number(static_cast<double>(m.position()))
+                                       : Value::Number(-1);
   });
   defMethod(mStringProto, "split", [](Runtime& rt, Value self, const std::vector<Value>& a) {
     std::string s = self.toString();
@@ -817,6 +1042,28 @@ void Runtime::InitBuiltins() {
     return Value::Bool(!a.empty() && a[0].isNumber() && std::isfinite(a[0].numVal) &&
                        std::trunc(a[0].numVal) == a[0].numVal);
   });
+  defMethod(numberCtor, "isSafeInteger", [](Runtime&, Value, const std::vector<Value>& a) {
+    return Value::Bool(!a.empty() && a[0].isNumber() && std::isfinite(a[0].numVal) &&
+                       std::trunc(a[0].numVal) == a[0].numVal &&
+                       std::fabs(a[0].numVal) <= 9007199254740991.0);
+  });
+  defMethod(numberCtor, "parseInt", [](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Number(std::numeric_limits<double>::quiet_NaN());
+    std::string s = a[0].toString();
+    int radix = (a.size() > 1 && !a[1].isUndefined()) ? a[1].toInt32() : 0;
+    char* end = nullptr;
+    long long v = std::strtoll(s.c_str(), &end, radix);
+    return (end == s.c_str()) ? Value::Number(std::numeric_limits<double>::quiet_NaN())
+                              : Value::Number(static_cast<double>(v));
+  });
+  defMethod(numberCtor, "parseFloat", [](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Number(std::numeric_limits<double>::quiet_NaN());
+    std::string s = a[0].toString();
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    return (end == s.c_str()) ? Value::Number(std::numeric_limits<double>::quiet_NaN())
+                              : Value::Number(v);
+  });
   defGlobal("Number", Value::Object(numberCtor));
 
   JsObject* boolCtor = newNativeFunction(
@@ -855,7 +1102,26 @@ void Runtime::InitBuiltins() {
   math1("log", std::log);
   math1("log2", std::log2);
   math1("log10", std::log10);
+  math1("log1p", std::log1p);
   math1("exp", std::exp);
+  math1("expm1", std::expm1);
+  math1("sinh", std::sinh);
+  math1("cosh", std::cosh);
+  math1("tanh", std::tanh);
+  defMethod(mathObj, "fround", [](Runtime&, Value, const std::vector<Value>& a) {
+    return Value::Number(a.empty() ? std::numeric_limits<double>::quiet_NaN()
+                                   : static_cast<double>(static_cast<float>(a[0].toNumber())));
+  });
+  defMethod(mathObj, "clz32", [](Runtime&, Value, const std::vector<Value>& a) {
+    uint32_t u = a.empty() ? 0u : a[0].toUint32();
+    if (u == 0u) return Value::Number(32.0);
+    int n = 0;
+    for (int b = 31; b >= 0; --b) {
+      if ((u & (1u << b)) != 0u) break;
+      ++n;
+    }
+    return Value::Number(static_cast<double>(n));
+  });
   defMethod(mathObj, "pow", [](Runtime&, Value, const std::vector<Value>& a) {
     if (a.size() < 2) return Value::Number(std::numeric_limits<double>::quiet_NaN());
     return Value::Number(std::pow(a[0].toNumber(), a[1].toNumber()));
@@ -969,6 +1235,36 @@ void Runtime::InitBuiltins() {
     if (self.isObject()) self.objVal->mapEntries.clear();
     return Value::Undefined();
   });
+  defMethod(mMapProto, "forEach", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (self.isObject() && !a.empty() && a[0].isCallable()) {
+      auto snap = self.objVal->mapEntries;
+      for (const auto& [k, v] : snap) rt.call(a[0], Value::Undefined(), {v, k, self});
+    }
+    return Value::Undefined();
+  });
+  defMethod(mMapProto, "keys", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    std::vector<Value> out;
+    if (self.isObject()) {
+      for (const auto& [k, _] : self.objVal->mapEntries) out.push_back(k);
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+  defMethod(mMapProto, "values", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    std::vector<Value> out;
+    if (self.isObject()) {
+      for (const auto& [_, v] : self.objVal->mapEntries) out.push_back(v);
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+  defMethod(mMapProto, "entries", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    std::vector<Value> out;
+    if (self.isObject()) {
+      for (const auto& [k, v] : self.objVal->mapEntries) {
+        out.push_back(Value::Object(rt.newArray({k, v})));
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
   JsObject* mapCtor = newNativeFunction("Map", [](Runtime& rt, Value, const std::vector<Value>& a) {
     auto* m = rt.heap().allocate<JsObject>(ObjectKind::Map, rt.mapProto());
     if (!a.empty() && a[0].isObject() && a[0].objVal->kind() == ObjectKind::Array) {
@@ -1013,6 +1309,28 @@ void Runtime::InitBuiltins() {
   defMethod(mSetProto, "clear", [](Runtime&, Value self, const std::vector<Value>&) {
     if (self.isObject()) self.objVal->setEntries.clear();
     return Value::Undefined();
+  });
+  defMethod(mSetProto, "forEach", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (self.isObject() && !a.empty() && a[0].isCallable()) {
+      auto snap = self.objVal->setEntries;
+      for (const auto& v : snap) rt.call(a[0], Value::Undefined(), {v, v, self});
+    }
+    return Value::Undefined();
+  });
+  defMethod(mSetProto, "values", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    return Value::Object(rt.newArray(self.isObject() ? self.objVal->setEntries : std::vector<Value>{}));
+  });
+  defMethod(mSetProto, "keys", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    return Value::Object(rt.newArray(self.isObject() ? self.objVal->setEntries : std::vector<Value>{}));
+  });
+  defMethod(mSetProto, "entries", [](Runtime& rt, Value self, const std::vector<Value>&) {
+    std::vector<Value> out;
+    if (self.isObject()) {
+      for (const auto& v : self.objVal->setEntries) {
+        out.push_back(Value::Object(rt.newArray({v, v})));
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
   });
   JsObject* setCtor = newNativeFunction("Set", [](Runtime& rt, Value, const std::vector<Value>& a) {
     auto* s = rt.heap().allocate<JsObject>(ObjectKind::Set, rt.setProto());
@@ -1104,7 +1422,7 @@ void Runtime::InitBuiltins() {
   // Error классы
   //---------------------------------------------------------------------------
   for (const char* errName : {"Error", "TypeError", "ReferenceError",
-                              "RangeError", "SyntaxError"}) {
+                              "RangeError", "SyntaxError", "URIError", "EvalError"}) {
     std::string nm(errName);
     JsObject* ctor = newNativeFunction(
         nm, [nm](Runtime& rt, Value, const std::vector<Value>& a) {
@@ -1112,6 +1430,17 @@ void Runtime::InitBuiltins() {
         });
     ctor->defineData("prototype", Value::Object(mErrorProto), false, false, false);
     defGlobal(nm, Value::Object(ctor));
+  }
+  {
+    JsObject* aggCtor = newNativeFunction(
+        "AggregateError", [](Runtime& rt, Value, const std::vector<Value>& a) {
+          JsObject* err = rt.newError("AggregateError", a.size() > 1 ? a[1].toString() : "");
+          std::vector<Value> errs = a.empty() ? std::vector<Value>{} : rt.iterateToVector(a[0]);
+          err->defineData("errors", Value::Object(rt.newArray(std::move(errs))));
+          return Value::Object(err);
+        });
+    aggCtor->defineData("prototype", Value::Object(mErrorProto), false, false, false);
+    defGlobal("AggregateError", Value::Object(aggCtor));
   }
 
   //---------------------------------------------------------------------------
@@ -1217,16 +1546,206 @@ void Runtime::InitBuiltins() {
     }
     return Value::Object(outP);
   });
+  defMethod(promiseCtor, "race", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    JsObject* outP = rt.newPromise();
+    if (a.empty()) return Value::Object(outP);
+    for (const auto& item : rt.iterateToVector(a[0])) {
+      JsObject* p = (item.isObject() && item.objVal->kind() == ObjectKind::Promise)
+                        ? item.objVal
+                        : [&]() {
+                            JsObject* np = rt.newPromise();
+                            rt.resolvePromise(np, item);
+                            return np;
+                          }();
+      auto* onFul = rt.newNativeFunction("", [outP](Runtime& r, Value, const std::vector<Value>& args) {
+        r.resolvePromise(outP, args.empty() ? Value::Undefined() : args[0]);
+        return Value::Undefined();
+      });
+      auto* onRej = rt.newNativeFunction("", [outP](Runtime& r, Value, const std::vector<Value>& args) {
+        r.rejectPromise(outP, args.empty() ? Value::Undefined() : args[0]);
+        return Value::Undefined();
+      });
+      rt.thenPromise(p, onFul, onRej);
+    }
+    return Value::Object(outP);
+  });
+  defMethod(promiseCtor, "allSettled", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    JsObject* outP = rt.newPromise();
+    auto items = a.empty() ? std::vector<Value>{} : rt.iterateToVector(a[0]);
+    if (items.empty()) {
+      rt.resolvePromise(outP, Value::Object(rt.newArray()));
+      return Value::Object(outP);
+    }
+    auto results = std::make_shared<std::vector<Value>>(items.size(), Value::Undefined());
+    auto remaining = std::make_shared<size_t>(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      JsObject* p = (items[i].isObject() && items[i].objVal->kind() == ObjectKind::Promise)
+                        ? items[i].objVal
+                        : [&]() {
+                            JsObject* np = rt.newPromise();
+                            rt.resolvePromise(np, items[i]);
+                            return np;
+                          }();
+      auto* onFul = rt.newNativeFunction("", [outP, results, remaining, i](
+                                                 Runtime& r, Value, const std::vector<Value>& args) {
+        JsObject* rec = r.newObject();
+        rec->defineData("status", Value::String("fulfilled"));
+        rec->defineData("value", args.empty() ? Value::Undefined() : args[0]);
+        (*results)[i] = Value::Object(rec);
+        if (--(*remaining) == 0) r.resolvePromise(outP, Value::Object(r.newArray(*results)));
+        return Value::Undefined();
+      });
+      auto* onRej = rt.newNativeFunction("", [outP, results, remaining, i](
+                                                 Runtime& r, Value, const std::vector<Value>& args) {
+        JsObject* rec = r.newObject();
+        rec->defineData("status", Value::String("rejected"));
+        rec->defineData("reason", args.empty() ? Value::Undefined() : args[0]);
+        (*results)[i] = Value::Object(rec);
+        if (--(*remaining) == 0) r.resolvePromise(outP, Value::Object(r.newArray(*results)));
+        return Value::Undefined();
+      });
+      rt.thenPromise(p, onFul, onRej);
+    }
+    return Value::Object(outP);
+  });
+  defMethod(promiseCtor, "any", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    JsObject* outP = rt.newPromise();
+    auto items = a.empty() ? std::vector<Value>{} : rt.iterateToVector(a[0]);
+    if (items.empty()) {
+      JsObject* err = rt.newError("AggregateError", "All promises were rejected");
+      err->defineData("errors", Value::Object(rt.newArray()));
+      rt.rejectPromise(outP, Value::Object(err));
+      return Value::Object(outP);
+    }
+    auto errors = std::make_shared<std::vector<Value>>(items.size(), Value::Undefined());
+    auto remaining = std::make_shared<size_t>(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      JsObject* p = (items[i].isObject() && items[i].objVal->kind() == ObjectKind::Promise)
+                        ? items[i].objVal
+                        : [&]() {
+                            JsObject* np = rt.newPromise();
+                            rt.resolvePromise(np, items[i]);
+                            return np;
+                          }();
+      auto* onFul = rt.newNativeFunction("", [outP](Runtime& r, Value, const std::vector<Value>& args) {
+        r.resolvePromise(outP, args.empty() ? Value::Undefined() : args[0]);
+        return Value::Undefined();
+      });
+      auto* onRej = rt.newNativeFunction("", [outP, errors, remaining, i](
+                                                 Runtime& r, Value, const std::vector<Value>& args) {
+        (*errors)[i] = args.empty() ? Value::Undefined() : args[0];
+        if (--(*remaining) == 0) {
+          JsObject* err = r.newError("AggregateError", "All promises were rejected");
+          err->defineData("errors", Value::Object(r.newArray(*errors)));
+          r.rejectPromise(outP, Value::Object(err));
+        }
+        return Value::Undefined();
+      });
+      rt.thenPromise(p, onFul, onRej);
+    }
+    return Value::Object(outP);
+  });
+  defMethod(promiseCtor, "withResolvers", [](Runtime& rt, Value, const std::vector<Value>&) {
+    JsObject* p = rt.newPromise();
+    auto* resFn = rt.newNativeFunction("resolve", [p](Runtime& r, Value, const std::vector<Value>& args) {
+      r.resolvePromise(p, args.empty() ? Value::Undefined() : args[0]);
+      return Value::Undefined();
+    });
+    auto* rejFn = rt.newNativeFunction("reject", [p](Runtime& r, Value, const std::vector<Value>& args) {
+      r.rejectPromise(p, args.empty() ? Value::Undefined() : args[0]);
+      return Value::Undefined();
+    });
+    JsObject* obj = rt.newObject();
+    obj->defineData("promise", Value::Object(p));
+    obj->defineData("resolve", Value::Object(resFn));
+    obj->defineData("reject", Value::Object(rejFn));
+    return Value::Object(obj);
+  });
   defGlobal("Promise", Value::Object(promiseCtor));
 
   //---------------------------------------------------------------------------
-  // TypedArray (Uint8Array, Int32Array, Float32Array, Float64Array)
+  // TypedArray.prototype и конструкторы
   //---------------------------------------------------------------------------
+  defMethod(mTypedArrayProto, "slice", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (!self.isObject() || self.objVal->kind() != ObjectKind::TypedArray) {
+      return Value::Object(rt.newTypedArray(TypedArrayKind::Uint8, 0));
+    }
+    size_t len = self.objVal->get("length", &rt, self.objVal).toUint32();
+    int32_t s = a.empty() ? 0 : ClampIndex(a[0].toNumber(), len);
+    int32_t e = (a.size() < 2 || a[1].isUndefined()) ? static_cast<int32_t>(len)
+                                                     : ClampIndex(a[1].toNumber(), len);
+    size_t outLen = e > s ? static_cast<size_t>(e - s) : 0;
+    JsObject* out = rt.newTypedArray(self.objVal->typedArrayKind, outLen);
+    for (size_t i = 0; i < outLen; ++i) {
+      out->set(std::to_string(i),
+               self.objVal->get(std::to_string(static_cast<size_t>(s) + i), &rt, self.objVal),
+               &rt, out);
+    }
+    return Value::Object(out);
+  });
+  defMethod(mTypedArrayProto, "subarray", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    return rt.call(rt.typedArrayProto()->get("slice", &rt, rt.typedArrayProto()), self, a);
+  });
+  defMethod(mTypedArrayProto, "fill", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (!self.isObject() || a.empty()) return self;
+    size_t len = self.objVal->get("length", &rt, self.objVal).toUint32();
+    int32_t s = a.size() > 1 ? ClampIndex(a[1].toNumber(), len) : 0;
+    int32_t e = (a.size() > 2 && !a[2].isUndefined()) ? ClampIndex(a[2].toNumber(), len)
+                                                      : static_cast<int32_t>(len);
+    for (int32_t i = s; i < e; ++i) {
+      self.objVal->set(std::to_string(i), a[0], &rt, self.objVal);
+    }
+    return self;
+  });
+  defMethod(mTypedArrayProto, "set", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (!self.isObject() || a.empty()) return Value::Undefined();
+    auto vals = rt.iterateToVector(a[0]);
+    size_t offset = a.size() > 1 ? static_cast<size_t>(std::max(0, a[1].toInt32())) : 0;
+    for (size_t i = 0; i < vals.size(); ++i) {
+      self.objVal->set(std::to_string(offset + i), vals[i], &rt, self.objVal);
+    }
+    return Value::Undefined();
+  });
+  defMethod(mTypedArrayProto, "map", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (!self.isObject() || a.empty() || !a[0].isCallable()) {
+      return Value::Object(rt.newTypedArray(TypedArrayKind::Uint8, 0));
+    }
+    size_t len = self.objVal->get("length", &rt, self.objVal).toUint32();
+    JsObject* out = rt.newTypedArray(self.objVal->typedArrayKind, len);
+    for (size_t i = 0; i < len; ++i) {
+      Value v = self.objVal->get(std::to_string(i), &rt, self.objVal);
+      Value mv = rt.call(a[0], Value::Undefined(), {v, Value::Number(static_cast<double>(i)), self});
+      out->set(std::to_string(i), mv, &rt, out);
+    }
+    return Value::Object(out);
+  });
+  defMethod(mTypedArrayProto, "reduce", [](Runtime& rt, Value self, const std::vector<Value>& a) {
+    if (!self.isObject() || a.empty() || !a[0].isCallable()) {
+      rt.throwError("TypeError", "TypedArray.reduce requires callback");
+    }
+    size_t len = self.objVal->get("length", &rt, self.objVal).toUint32();
+    size_t start = 0;
+    Value acc;
+    if (a.size() >= 2) {
+      acc = a[1];
+    } else {
+      if (len == 0) rt.throwError("TypeError", "Reduce of empty TypedArray");
+      acc = self.objVal->get("0", &rt, self.objVal);
+      start = 1;
+    }
+    for (size_t i = start; i < len; ++i) {
+      acc = rt.call(a[0], Value::Undefined(),
+                    {acc, self.objVal->get(std::to_string(i), &rt, self.objVal),
+                     Value::Number(static_cast<double>(i)), self});
+    }
+    return acc;
+  });
+
   auto defTypedArray = [&](const std::string& name, TypedArrayKind kind) {
     JsObject* ctor = newNativeFunction(
         name, [kind](Runtime& rt, Value, const std::vector<Value>& a) {
-          if (!a.empty() && a[0].isObject() && a[0].objVal->kind() == ObjectKind::Array) {
-            const auto& elems = a[0].objVal->elements;
+          if (!a.empty() && a[0].isObject()) {
+            auto elems = rt.iterateToVector(a[0]);
             JsObject* ta = rt.newTypedArray(kind, elems.size());
             for (size_t i = 0; i < elems.size(); ++i) {
               ta->set(std::to_string(i), elems[i], &rt, ta);
@@ -1240,17 +1759,89 @@ void Runtime::InitBuiltins() {
     defGlobal(name, Value::Object(ctor));
   };
   defTypedArray("Uint8Array", TypedArrayKind::Uint8);
+  defTypedArray("Int8Array", TypedArrayKind::Int8);
+  defTypedArray("Uint8ClampedArray", TypedArrayKind::Uint8Clamped);
+  defTypedArray("Int16Array", TypedArrayKind::Int16);
+  defTypedArray("Uint16Array", TypedArrayKind::Uint16);
   defTypedArray("Int32Array", TypedArrayKind::Int32);
+  defTypedArray("Uint32Array", TypedArrayKind::Uint32);
   defTypedArray("Float32Array", TypedArrayKind::Float32);
   defTypedArray("Float64Array", TypedArrayKind::Float64);
 
   //---------------------------------------------------------------------------
-  // Symbol
+  // Symbol (well-known Symbol.iterator / Symbol.toStringTag + Symbol.for / keyFor)
   //---------------------------------------------------------------------------
-  defGlobal("Symbol", Value::Object(newNativeFunction(
+  JsObject* symCtor = newNativeFunction(
       "Symbol", [this](Runtime&, Value, const std::vector<Value>& a) {
         return Value::Symbol(mNextSymbolId++, a.empty() ? "" : a[0].toString());
+      });
+  symCtor->defineData("iterator", Value::Symbol(1, "Symbol.iterator"), false, false, false);
+  symCtor->defineData("toStringTag", Value::Symbol(2, "Symbol.toStringTag"), false, false, false);
+  defMethod(symCtor, "for", [this](Runtime&, Value, const std::vector<Value>& a) {
+    std::string key = a.empty() ? "undefined" : a[0].toString();
+    auto it = mSymbolRegistry.find(key);
+    if (it != mSymbolRegistry.end()) return Value::Symbol(it->second, key);
+    uint64_t id = mNextSymbolId++;
+    mSymbolRegistry[key] = id;
+    return Value::Symbol(id, key);
+  });
+  defMethod(symCtor, "keyFor", [this](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty() || !a[0].isSymbol()) return Value::Undefined();
+    for (const auto& [k, id] : mSymbolRegistry) {
+      if (id == a[0].symId) return Value::String(k);
+    }
+    return Value::Undefined();
+  });
+  defGlobal("Symbol", Value::Object(symCtor));
+
+  //---------------------------------------------------------------------------
+  // ES6 Proxy & Reflect
+  //---------------------------------------------------------------------------
+  defGlobal("Proxy", Value::Object(newNativeFunction(
+      "Proxy", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.size() < 2 || !a[0].isObject() || !a[1].isObject()) {
+          rt.throwError("TypeError", "Cannot create proxy with a non-object as target or handler");
+        }
+        auto* px = rt.heap().allocate<JsObject>(ObjectKind::Proxy, a[0].objVal->prototype());
+        px->proxyTarget = a[0].objVal;
+        px->proxyHandler = a[1].objVal;
+        return Value::Object(px);
       })));
+
+  JsObject* reflectObj = newObject();
+  defMethod(reflectObj, "get", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 2 || !a[0].isObject()) rt.throwError("TypeError", "Reflect.get target must be object");
+    JsObject* recv = (a.size() > 2 && a[2].isObject()) ? a[2].objVal : a[0].objVal;
+    return a[0].objVal->get(a[1].toString(), &rt, recv);
+  });
+  defMethod(reflectObj, "set", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 3 || !a[0].isObject()) rt.throwError("TypeError", "Reflect.set target must be object");
+    JsObject* recv = (a.size() > 3 && a[3].isObject()) ? a[3].objVal : a[0].objVal;
+    return Value::Bool(a[0].objVal->set(a[1].toString(), a[2], &rt, recv));
+  });
+  defMethod(reflectObj, "has", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 2 || !a[0].isObject()) rt.throwError("TypeError", "Reflect.has target must be object");
+    return Value::Bool(a[0].objVal->hasProperty(a[1].toString(), &rt));
+  });
+  defMethod(reflectObj, "deleteProperty", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 2 || !a[0].isObject()) rt.throwError("TypeError", "Reflect.deleteProperty target must be object");
+    return Value::Bool(a[0].objVal->deleteProperty(a[1].toString(), &rt));
+  });
+  defMethod(reflectObj, "ownKeys", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.empty() || !a[0].isObject()) rt.throwError("TypeError", "Reflect.ownKeys target must be object");
+    std::vector<Value> ks;
+    for (const auto& k : a[0].objVal->ownKeys(&rt)) ks.push_back(Value::String(k));
+    return Value::Object(rt.newArray(std::move(ks)));
+  });
+  defMethod(reflectObj, "apply", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 3 || !a[0].isCallable()) rt.throwError("TypeError", "Reflect.apply target must be callable");
+    return rt.call(a[0], a[1], rt.iterateToVector(a[2]));
+  });
+  defMethod(reflectObj, "construct", [](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.size() < 2 || !a[0].isCallable()) rt.throwError("TypeError", "Reflect.construct target must be callable");
+    return rt.construct(a[0], rt.iterateToVector(a[1]));
+  });
+  defGlobal("Reflect", Value::Object(reflectObj));
 
   //---------------------------------------------------------------------------
   // Глобальные константы и функции

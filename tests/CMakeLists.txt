@@ -95,3 +95,7 @@ add_test(NAME fission_multiprocess_test COMMAND fission_multiprocess_test)
 add_executable(layout_reftest layout_reftest.cpp)
 target_link_libraries(layout_reftest PRIVATE chrome)
 add_test(NAME layout_reftest COMMAND layout_reftest)
+
+add_executable(js_es2023_conformance_test js_es2023_conformance_test.cpp)
+target_link_libraries(js_es2023_conformance_test PRIVATE js dom)
+add_test(NAME js_es2023_conformance_test COMMAND js_es2023_conformance_test)

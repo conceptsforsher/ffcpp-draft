@@ -20,16 +20,20 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
 
+#include "dom/forms.hpp"
 #include "dom/html_parser.hpp"
+#include "media/web_audio.hpp"
 #include "network/url/standard_url.hpp"
 #include "platform/encoding/encoding_rs.hpp"
 #include "security/origin.hpp"
 #include "security/webcrypto.hpp"
+#include "storage/indexed_db.hpp"
 #include "wasm/wasm_engine.hpp"
 
 namespace js {
@@ -471,6 +475,162 @@ std::string FormatPx(float v) {
   std::ostringstream oss;
   oss << v << "px";
   return oss.str();
+}
+
+//-----------------------------------------------------------------------------
+// Вспомогательные конвертеры для IndexedDB (JS Value <-> storage::idb::IdbKey)
+//-----------------------------------------------------------------------------
+
+std::optional<storage::idb::IdbKey> JsValueToIdbKey(const Value& v) {
+  if (v.isNumber()) {
+    if (std::isnan(v.numVal)) return std::nullopt;
+    return storage::idb::IdbKey::Number(v.numVal);
+  }
+  if (v.isString()) {
+    return storage::idb::IdbKey::String(v.strVal);
+  }
+  if (v.isObject() && v.objVal) {
+    if (v.objVal->kind() == ObjectKind::Date) {
+      if (std::isnan(v.objVal->timestampMs)) return std::nullopt;
+      return storage::idb::IdbKey::Date(v.objVal->timestampMs);
+    }
+    if (v.objVal->kind() == ObjectKind::TypedArray) {
+      return storage::idb::IdbKey::Binary(v.objVal->rawBytes);
+    }
+    if (v.objVal->kind() == ObjectKind::Array) {
+      std::vector<storage::idb::IdbKey> elems;
+      elems.reserve(v.objVal->elements.size());
+      for (const auto& el : v.objVal->elements) {
+        auto sub = JsValueToIdbKey(el);
+        if (!sub) return std::nullopt;
+        elems.push_back(std::move(*sub));
+      }
+      return storage::idb::IdbKey::Array(std::move(elems));
+    }
+  }
+  return std::nullopt;
+}
+
+Value IdbKeyToJsValue(Runtime& rt, const storage::idb::IdbKey& k) {
+  switch (k.type) {
+    case storage::idb::KeyType::Number:
+      return Value::Number(k.numVal);
+    case storage::idb::KeyType::Date: {
+      auto* d = rt.heap().allocate<JsObject>(ObjectKind::Date, rt.dateProto());
+      d->timestampMs = k.numVal;
+      return Value::Object(d);
+    }
+    case storage::idb::KeyType::String:
+      return Value::String(k.strVal);
+    case storage::idb::KeyType::Binary: {
+      auto* ta = rt.newTypedArray(TypedArrayKind::Uint8, k.binVal.size());
+      ta->rawBytes = k.binVal;
+      return Value::Object(ta);
+    }
+    case storage::idb::KeyType::Array: {
+      std::vector<Value> elems;
+      elems.reserve(k.arrayVal.size());
+      for (const auto& el : k.arrayVal) {
+        elems.push_back(IdbKeyToJsValue(rt, el));
+      }
+      return Value::Object(rt.newArray(std::move(elems)));
+    }
+  }
+  return Value::Undefined();
+}
+
+JsObject* MakeKeyRangeObject(Runtime& rt, storage::idb::KeyRange range) {
+  auto rangePtr = std::make_shared<storage::idb::KeyRange>(std::move(range));
+  auto* obj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+  obj->hostTag = "IDBKeyRange";
+  obj->hostPtr = rangePtr.get();
+  obj->hostGetter = [rangePtr](Runtime& r, const std::string& k) -> std::optional<Value> {
+    if (k == "lower") {
+      return rangePtr->lower ? IdbKeyToJsValue(r, *rangePtr->lower) : Value::Undefined();
+    }
+    if (k == "upper") {
+      return rangePtr->upper ? IdbKeyToJsValue(r, *rangePtr->upper) : Value::Undefined();
+    }
+    if (k == "lowerOpen") return Value::Bool(rangePtr->lowerOpen);
+    if (k == "upperOpen") return Value::Bool(rangePtr->upperOpen);
+    return std::nullopt;
+  };
+  obj->defineData("includes", Value::Object(rt.newNativeFunction(
+      "includes", [rangePtr](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.empty()) return Value::Bool(false);
+        auto key = JsValueToIdbKey(a[0]);
+        return Value::Bool(key.has_value() && rangePtr->includes(*key));
+      })));
+  return obj;
+}
+
+std::optional<storage::idb::KeyRange> ExtractIdbQueryRange(const Value& v) {
+  if (v.isUndefined() || v.isNull()) return std::nullopt;
+  if (v.isObject() && v.objVal && v.objVal->kind() == ObjectKind::Host &&
+      v.objVal->hostTag == "IDBKeyRange" && v.objVal->hostPtr) {
+    return *static_cast<const storage::idb::KeyRange*>(v.objVal->hostPtr);
+  }
+  if (auto k = JsValueToIdbKey(v)) {
+    return storage::idb::KeyRange::only(*k);
+  }
+  return std::nullopt;
+}
+
+Value ParseStoredJsonOrString(Runtime& rt, const std::string& jsonStr) {
+  try {
+    return JsonParse(rt, jsonStr);
+  } catch (const std::exception&) {
+    return Value::String(jsonStr);
+  }
+}
+
+JsObject* MakeIdbRequestObject(Runtime& rt) {
+  auto* req = rt.newObject();
+  req->defineData("result", Value::Undefined());
+  req->defineData("error", Value::Null());
+  req->defineData("readyState", Value::String("pending"));
+  req->defineData("onsuccess", Value::Null());
+  req->defineData("onerror", Value::Null());
+  return req;
+}
+
+void FireIdbRequestEvent(Runtime& rt, JsObject* req, const std::string& handlerProp) {
+  Value cb = req->get(handlerProp, &rt, req);
+  if (cb.isCallable()) {
+    auto* ev = rt.newObject();
+    ev->defineData("type", Value::String(handlerProp == "onsuccess" ? "success" : "error"));
+    ev->defineData("target", Value::Object(req));
+    rt.call(cb, Value::Object(req), {Value::Object(ev)});
+  }
+}
+
+//-----------------------------------------------------------------------------
+// Вспомогательная обёртка AudioParam для Web Audio API
+//-----------------------------------------------------------------------------
+
+JsObject* MakeAudioParam(Runtime& rt,
+                         std::shared_ptr<media::OfflineAudioContext> ctxKeepAlive,
+                         std::function<double()> getter,
+                         std::function<void(double)> setter) {
+  auto* param = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+  param->hostTag = "AudioParam";
+  param->hostGetter = [ctxKeepAlive, getter](Runtime&, const std::string& k) -> std::optional<Value> {
+    if (k == "value") return Value::Number(getter());
+    return std::nullopt;
+  };
+  param->hostSetter = [ctxKeepAlive, setter](Runtime&, const std::string& k, const Value& v) -> bool {
+    if (k == "value") {
+      setter(v.toNumber());
+      return true;
+    }
+    return false;
+  };
+  param->defineData("setValueAtTime", Value::Object(rt.newNativeFunction(
+      "setValueAtTime", [ctxKeepAlive, setter, param](Runtime&, Value, const std::vector<Value>& a) {
+        if (!a.empty()) setter(a[0].toNumber());
+        return Value::Object(param);
+      })));
+  return param;
 }
 
 }  // namespace
@@ -1193,6 +1353,927 @@ void DomBridge::InstallWebPlatformApis() {
               return Value::Undefined();
             })));
         return Value::Object(xhr);
+      })));
+
+  // 18. MutationObserver (WHATWG DOM §4.3 поверх dom::MutationObserver + микротаски)
+  defGlobal("MutationObserver", Value::Object(mRt.newNativeFunction(
+      "MutationObserver", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty() || !a[0].isCallable()) {
+          rt.throwError("TypeError", "MutationObserver requires a callback function");
+        }
+        JsObject* jsCb = a[0].objVal;
+        auto* obsObj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+        obsObj->hostTag = "MutationObserver";
+        // Удерживаем jsCb в достижимом свойстве объекта для Mark-Sweep GC
+        obsObj->defineData("__callback", a[0], false, false, false);
+
+        auto wrapRecords = [this](Runtime& r, const std::vector<dom::MutationRecord>& recs) {
+          std::vector<Value> arr;
+          arr.reserve(recs.size());
+          for (const auto& rec : recs) {
+            auto* recObj = r.newObject();
+            recObj->defineData("type", Value::String(rec.type));
+            recObj->defineData("target",
+                               rec.target ? Value::Object(wrapNode(rec.target))
+                                          : Value::Null());
+            recObj->defineData("attributeName",
+                               rec.attributeName.empty()
+                                   ? Value::Null()
+                                   : Value::String(rec.attributeName));
+            recObj->defineData("oldValue",
+                               rec.oldValue.empty() ? Value::Null()
+                                                    : Value::String(rec.oldValue));
+            std::vector<Value> added;
+            added.reserve(rec.addedNodes.size());
+            for (dom::Node* n : rec.addedNodes) {
+              added.push_back(Value::Object(wrapNode(n)));
+            }
+            recObj->defineData("addedNodes", Value::Object(r.newArray(std::move(added))));
+            std::vector<Value> removed;
+            removed.reserve(rec.removedNodes.size());
+            for (dom::Node* n : rec.removedNodes) {
+              removed.push_back(Value::Object(wrapNode(n)));
+            }
+            recObj->defineData("removedNodes", Value::Object(r.newArray(std::move(removed))));
+            arr.push_back(Value::Object(recObj));
+          }
+          return r.newArray(std::move(arr));
+        };
+
+        auto nativeObs = std::make_shared<dom::MutationObserver>(
+            [this, jsCb, obsObj, wrapRecords](const std::vector<dom::MutationRecord>& recs) {
+              JsObject* jsRecs = wrapRecords(mRt, recs);
+              try {
+                mRt.call(Value::Object(jsCb), Value::Object(obsObj),
+                         {Value::Object(jsRecs), Value::Object(obsObj)});
+              } catch (const JsException&) {
+                // Исключения в микротаске MutationObserver не роняют цикл событий
+              }
+            });
+
+        std::weak_ptr<dom::MutationObserver> weakObs = nativeObs;
+        nativeObs->setOnEnqueue([this, weakObs]() {
+          mRt.enqueueMicrotask([weakObs]() {
+            if (auto locked = weakObs.lock()) {
+              locked->deliverPending();
+            }
+          });
+        });
+        mOwnedObservers.push_back(nativeObs);
+
+        obsObj->defineData("observe", Value::Object(rt.newNativeFunction(
+            "observe", [nativeObs](Runtime& r, Value, const std::vector<Value>& args) {
+              if (args.empty() || !args[0].isObject() || !args[0].objVal ||
+                  args[0].objVal->kind() != ObjectKind::Host) {
+                r.throwError("TypeError", "MutationObserver.observe requires a DOM Node");
+              }
+              dom::Node* target = nullptr;
+              const std::string& tag = args[0].objVal->hostTag;
+              if (tag == "Element" || tag == "Text" || tag == "Node" ||
+                  tag == "Document" || tag == "DocumentFragment") {
+                target = static_cast<dom::Node*>(args[0].objVal->hostPtr);
+              }
+              if (!target) {
+                r.throwError("TypeError", "MutationObserver.observe invalid target node");
+              }
+              dom::MutationObserverInit init;
+              if (args.size() >= 2 && args[1].isObject() && args[1].objVal) {
+                JsObject* o = args[1].objVal;
+                init.childList = o->get("childList", &r, o).toBoolean();
+                init.attributes = o->get("attributes", &r, o).toBoolean();
+                init.characterData = o->get("characterData", &r, o).toBoolean();
+                init.subtree = o->get("subtree", &r, o).toBoolean();
+                init.attributeOldValue = o->get("attributeOldValue", &r, o).toBoolean();
+                if (init.attributeOldValue) init.attributes = true;
+              }
+              nativeObs->observe(target, init);
+              return Value::Undefined();
+            })));
+        obsObj->defineData("disconnect", Value::Object(rt.newNativeFunction(
+            "disconnect", [nativeObs](Runtime&, Value, const std::vector<Value>&) {
+              nativeObs->disconnect();
+              return Value::Undefined();
+            })));
+        obsObj->defineData("takeRecords", Value::Object(rt.newNativeFunction(
+            "takeRecords", [nativeObs, wrapRecords](Runtime& r, Value, const std::vector<Value>&) {
+              return Value::Object(wrapRecords(r, nativeObs->takeRecords()));
+            })));
+        return Value::Object(obsObj);
+      })));
+
+  // 19. FormData (WHATWG XHR/HTML FormData поверх dom::forms::ConstructFormData)
+  defGlobal("FormData", Value::Object(mRt.newNativeFunction(
+      "FormData", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        auto entries = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
+        if (!a.empty() && a[0].isObject() && a[0].objVal &&
+            a[0].objVal->kind() == ObjectKind::Host &&
+            a[0].objVal->hostTag == "Element" && a[0].objVal->hostPtr) {
+          const auto* formEl = static_cast<const dom::Element*>(a[0].objVal->hostPtr);
+          for (const auto& f : dom::forms::ConstructFormData(*formEl)) {
+            entries->emplace_back(f.name, f.value);
+          }
+        }
+        auto* fd = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+        fd->hostTag = "FormData";
+
+        auto defFd = [&](const std::string& nm, NativeCallback fn) {
+          fd->defineData(nm, Value::Object(rt.newNativeFunction(nm, std::move(fn))));
+        };
+        defFd("append", [entries](Runtime&, Value, const std::vector<Value>& args) {
+          if (args.size() >= 2) {
+            entries->emplace_back(args[0].toString(), args[1].toString());
+          }
+          return Value::Undefined();
+        });
+        defFd("set", [entries](Runtime&, Value, const std::vector<Value>& args) {
+          if (args.size() >= 2) {
+            std::string k = args[0].toString();
+            std::string v = args[1].toString();
+            bool replaced = false;
+            std::vector<std::pair<std::string, std::string>> next;
+            for (auto& [ek, ev] : *entries) {
+              if (ek == k) {
+                if (!replaced) {
+                  next.emplace_back(k, v);
+                  replaced = true;
+                }
+              } else {
+                next.emplace_back(std::move(ek), std::move(ev));
+              }
+            }
+            if (!replaced) next.emplace_back(std::move(k), std::move(v));
+            *entries = std::move(next);
+          }
+          return Value::Undefined();
+        });
+        defFd("get", [entries](Runtime&, Value, const std::vector<Value>& args) {
+          if (args.empty()) return Value::Null();
+          std::string k = args[0].toString();
+          for (const auto& [ek, ev] : *entries) {
+            if (ek == k) return Value::String(ev);
+          }
+          return Value::Null();
+        });
+        defFd("getAll", [entries](Runtime& r, Value, const std::vector<Value>& args) {
+          std::vector<Value> out;
+          if (!args.empty()) {
+            std::string k = args[0].toString();
+            for (const auto& [ek, ev] : *entries) {
+              if (ek == k) out.push_back(Value::String(ev));
+            }
+          }
+          return Value::Object(r.newArray(std::move(out)));
+        });
+        defFd("has", [entries](Runtime&, Value, const std::vector<Value>& args) {
+          if (args.empty()) return Value::Bool(false);
+          std::string k = args[0].toString();
+          for (const auto& [ek, ev] : *entries) {
+            if (ek == k) return Value::Bool(true);
+          }
+          return Value::Bool(false);
+        });
+        defFd("delete", [entries](Runtime&, Value, const std::vector<Value>& args) {
+          if (!args.empty()) {
+            std::string k = args[0].toString();
+            entries->erase(
+                std::remove_if(entries->begin(), entries->end(),
+                               [&](const auto& kv) { return kv.first == k; }),
+                entries->end());
+          }
+          return Value::Undefined();
+        });
+        defFd("forEach", [entries](Runtime& r, Value, const std::vector<Value>& args) {
+          if (args.empty() || !args[0].isCallable()) return Value::Undefined();
+          for (const auto& [ek, ev] : *entries) {
+            r.call(args[0], Value::Undefined(), {Value::String(ev), Value::String(ek)});
+          }
+          return Value::Undefined();
+        });
+        defFd("entries", [entries](Runtime& r, Value, const std::vector<Value>&) {
+          std::vector<Value> out;
+          out.reserve(entries->size());
+          for (const auto& [ek, ev] : *entries) {
+            out.push_back(Value::Object(r.newArray({Value::String(ek), Value::String(ev)})));
+          }
+          return Value::Object(r.newArray(std::move(out)));
+        });
+        defFd("keys", [entries](Runtime& r, Value, const std::vector<Value>&) {
+          std::vector<Value> out;
+          out.reserve(entries->size());
+          for (const auto& [ek, _] : *entries) {
+            out.push_back(Value::String(ek));
+          }
+          return Value::Object(r.newArray(std::move(out)));
+        });
+        defFd("values", [entries](Runtime& r, Value, const std::vector<Value>&) {
+          std::vector<Value> out;
+          out.reserve(entries->size());
+          for (const auto& [_, ev] : *entries) {
+            out.push_back(Value::String(ev));
+          }
+          return Value::Object(r.newArray(std::move(out)));
+        });
+        // Поддержка итерации for (const [k, v] of fd) через [Symbol.iterator]
+        fd->defineData("Symbol(Symbol.iterator)", Value::Object(rt.newNativeFunction(
+            "Symbol.iterator", [entries](Runtime& r, Value, const std::vector<Value>&) {
+              auto idx = std::make_shared<size_t>(0);
+              auto* iter = r.newObject();
+              iter->defineData("next", Value::Object(r.newNativeFunction(
+                  "next", [entries, idx](Runtime& r2, Value, const std::vector<Value>&) {
+                    auto* step = r2.newObject();
+                    if (*idx < entries->size()) {
+                      const auto& [ek, ev] = (*entries)[(*idx)++];
+                      step->defineData("value", Value::Object(r2.newArray(
+                                                    {Value::String(ek), Value::String(ev)})));
+                      step->defineData("done", Value::Bool(false));
+                    } else {
+                      step->defineData("value", Value::Undefined());
+                      step->defineData("done", Value::Bool(true));
+                    }
+                    return Value::Object(step);
+                  })));
+              return Value::Object(iter);
+            })));
+        return Value::Object(fd);
+      })));
+
+  // 20. IDBKeyRange и window.indexedDB (W3C IndexedDB поверх storage::idb::IdbFactory)
+  JsObject* keyRangeCtor = mRt.newObject();
+  keyRangeCtor->defineData("only", Value::Object(mRt.newNativeFunction(
+      "only", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty()) rt.throwError("DataError", "IDBKeyRange.only requires 1 argument");
+        auto k = JsValueToIdbKey(a[0]);
+        if (!k) rt.throwError("DataError", "Invalid IndexedDB key");
+        return Value::Object(MakeKeyRangeObject(rt, storage::idb::KeyRange::only(*k)));
+      })));
+  keyRangeCtor->defineData("lowerBound", Value::Object(mRt.newNativeFunction(
+      "lowerBound", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty()) rt.throwError("DataError", "IDBKeyRange.lowerBound requires 1 argument");
+        auto k = JsValueToIdbKey(a[0]);
+        if (!k) rt.throwError("DataError", "Invalid IndexedDB key");
+        bool open = a.size() >= 2 ? a[1].toBoolean() : false;
+        return Value::Object(MakeKeyRangeObject(rt, storage::idb::KeyRange::lowerBound(*k, open)));
+      })));
+  keyRangeCtor->defineData("upperBound", Value::Object(mRt.newNativeFunction(
+      "upperBound", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty()) rt.throwError("DataError", "IDBKeyRange.upperBound requires 1 argument");
+        auto k = JsValueToIdbKey(a[0]);
+        if (!k) rt.throwError("DataError", "Invalid IndexedDB key");
+        bool open = a.size() >= 2 ? a[1].toBoolean() : false;
+        return Value::Object(MakeKeyRangeObject(rt, storage::idb::KeyRange::upperBound(*k, open)));
+      })));
+  keyRangeCtor->defineData("bound", Value::Object(mRt.newNativeFunction(
+      "bound", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.size() < 2) rt.throwError("DataError", "IDBKeyRange.bound requires 2 arguments");
+        auto lo = JsValueToIdbKey(a[0]);
+        auto hi = JsValueToIdbKey(a[1]);
+        if (!lo || !hi || *lo > *hi) rt.throwError("DataError", "Invalid IDBKeyRange bounds");
+        bool loOpen = a.size() >= 3 ? a[2].toBoolean() : false;
+        bool hiOpen = a.size() >= 4 ? a[3].toBoolean() : false;
+        return Value::Object(
+            MakeKeyRangeObject(rt, storage::idb::KeyRange::bound(*lo, *hi, loOpen, hiOpen)));
+      })));
+  defGlobal("IDBKeyRange", Value::Object(keyRangeCtor));
+
+  JsObject* idbFactoryObj = mRt.newObject();
+  auto factoryPtr = mIdbFactory;
+  idbFactoryObj->defineData("open", Value::Object(mRt.newNativeFunction(
+      "open", [this, factoryPtr](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty()) rt.throwError("TypeError", "indexedDB.open requires a database name");
+        std::string dbName = a[0].toString();
+        uint64_t version =
+            (a.size() >= 2 && !a[1].isUndefined())
+                ? static_cast<uint64_t>(std::max(1.0, a[1].toNumber()))
+                : 1ULL;
+
+        JsObject* openReq = MakeIdbRequestObject(rt);
+        openReq->defineData("onupgradeneeded", Value::Null());
+
+        std::string origin = ParseJsUrl(mWindow.document().url).origin();
+        if (origin.empty() || origin == "null") origin = "null";
+
+        rt.enqueueMicrotask([this, factoryPtr, openReq, origin, dbName, version]() {
+          struct DbBinding {
+            std::shared_ptr<storage::idb::IdbDatabase> db;
+            storage::idb::IdbTransaction* activeUpgradeTx{nullptr};
+          };
+          auto binding = std::make_shared<DbBinding>();
+
+          auto makeObjectStoreObj = [&](Runtime& r,
+                                        std::shared_ptr<storage::idb::IdbTransaction> txShared,
+                                        storage::idb::IdbTransaction* rawTx,
+                                        const std::string& storeName,
+                                        std::shared_ptr<int> pendingReqs,
+                                        JsObject* txObj) -> JsObject* {
+            auto* stObj = r.newObject();
+            stObj->defineData("name", Value::String(storeName));
+
+            auto getTx = [txShared, rawTx]() -> storage::idb::IdbTransaction* {
+              return txShared ? txShared.get() : rawTx;
+            };
+
+            auto scheduleReqDone = [pendingReqs, txShared, txObj](
+                                       Runtime& r2, JsObject* req, Value resVal,
+                                       std::optional<std::string> errMsg) {
+              if (pendingReqs) ++(*pendingReqs);
+              r2.enqueueMicrotask([&r2, req, resVal, errMsg, pendingReqs, txShared, txObj]() {
+                req->set("readyState", Value::String("done"));
+                if (errMsg) {
+                  req->set("error", Value::Object(r2.newError("DOMException", *errMsg)));
+                  FireIdbRequestEvent(r2, req, "onerror");
+                } else {
+                  req->set("result", resVal);
+                  FireIdbRequestEvent(r2, req, "onsuccess");
+                }
+                if (pendingReqs) {
+                  --(*pendingReqs);
+                  if (*pendingReqs == 0 && txShared && txShared->active()) {
+                    txShared->commit();
+                    if (txObj) {
+                      Value onComp = txObj->get("oncomplete", &r2, txObj);
+                      if (onComp.isCallable()) {
+                        auto* ev = r2.newObject();
+                        ev->defineData("type", Value::String("complete"));
+                        ev->defineData("target", Value::Object(txObj));
+                        r2.call(onComp, Value::Object(txObj), {Value::Object(ev)});
+                      }
+                    }
+                  }
+                }
+              });
+            };
+
+            stObj->defineData("createIndex", Value::Object(r.newNativeFunction(
+                "createIndex", [getTx, storeName](Runtime& r2, Value, const std::vector<Value>& args) {
+                  auto* tx = getTx();
+                  if (!tx || args.size() < 2) {
+                    r2.throwError("InvalidStateError", "createIndex requires upgrade transaction");
+                  }
+                  std::string idxName = args[0].toString();
+                  std::string keyPath = args[1].toString();
+                  bool unique = false;
+                  if (args.size() >= 3 && args[2].isObject() && args[2].objVal) {
+                    unique = args[2].objVal->get("unique", &r2, args[2].objVal).toBoolean();
+                  }
+                  auto st = tx->createIndex(storeName, idxName, keyPath, unique);
+                  if (!st.ok()) r2.throwError("ConstraintError", st.message);
+                  auto* idxObj = r2.newObject();
+                  idxObj->defineData("name", Value::String(idxName));
+                  idxObj->defineData("keyPath", Value::String(keyPath));
+                  idxObj->defineData("unique", Value::Bool(unique));
+                  return Value::Object(idxObj);
+                })));
+
+            auto makeWriteFn = [&](bool isAdd) {
+              return [getTx, storeName, scheduleReqDone, isAdd](
+                         Runtime& r2, Value, const std::vector<Value>& args) {
+                auto* tx = getTx();
+                JsObject* req = MakeIdbRequestObject(r2);
+                if (!tx || args.empty()) {
+                  scheduleReqDone(r2, req, Value::Undefined(), "Transaction inactive");
+                  return Value::Object(req);
+                }
+                std::string jsonVal = JsonStringify(r2, args[0]);
+                std::optional<storage::idb::IdbKey> explicitKey;
+                if (args.size() >= 2 && !args[1].isUndefined()) {
+                  explicitKey = JsValueToIdbKey(args[1]);
+                }
+                storage::idb::IdbKey outKey;
+                auto st = isAdd ? tx->add(storeName, std::move(jsonVal), explicitKey, &outKey)
+                                : tx->put(storeName, std::move(jsonVal), explicitKey, &outKey);
+                if (!st.ok()) {
+                  scheduleReqDone(r2, req, Value::Undefined(), st.message);
+                } else {
+                  scheduleReqDone(r2, req, IdbKeyToJsValue(r2, outKey), std::nullopt);
+                }
+                return Value::Object(req);
+              };
+            };
+            stObj->defineData("put", Value::Object(r.newNativeFunction("put", makeWriteFn(false))));
+            stObj->defineData("add", Value::Object(r.newNativeFunction("add", makeWriteFn(true))));
+
+            stObj->defineData("get", Value::Object(r.newNativeFunction(
+                "get", [getTx, storeName, scheduleReqDone](Runtime& r2, Value, const std::vector<Value>& args) {
+                  auto* tx = getTx();
+                  JsObject* req = MakeIdbRequestObject(r2);
+                  if (!tx || args.empty()) {
+                    scheduleReqDone(r2, req, Value::Undefined(), std::nullopt);
+                    return Value::Object(req);
+                  }
+                  auto key = JsValueToIdbKey(args[0]);
+                  if (!key) {
+                    scheduleReqDone(r2, req, Value::Undefined(), "Invalid key");
+                    return Value::Object(req);
+                  }
+                  auto found = tx->get(storeName, *key);
+                  Value v = found ? ParseStoredJsonOrString(r2, *found) : Value::Undefined();
+                  scheduleReqDone(r2, req, std::move(v), std::nullopt);
+                  return Value::Object(req);
+                })));
+
+            stObj->defineData("getAll", Value::Object(r.newNativeFunction(
+                "getAll", [getTx, storeName, scheduleReqDone](Runtime& r2, Value, const std::vector<Value>& args) {
+                  auto* tx = getTx();
+                  JsObject* req = MakeIdbRequestObject(r2);
+                  if (!tx) {
+                    scheduleReqDone(r2, req, Value::Object(r2.newArray()), std::nullopt);
+                    return Value::Object(req);
+                  }
+                  std::optional<storage::idb::KeyRange> range;
+                  if (!args.empty()) range = ExtractIdbQueryRange(args[0]);
+                  size_t limit = (args.size() >= 2 && !args[1].isUndefined())
+                                     ? static_cast<size_t>(std::max(0.0, args[1].toNumber()))
+                                     : 0;
+                  auto recs = tx->getAll(storeName, range, limit);
+                  std::vector<Value> arr;
+                  arr.reserve(recs.size());
+                  for (const auto& rec : recs) {
+                    arr.push_back(ParseStoredJsonOrString(r2, rec.valueJson));
+                  }
+                  scheduleReqDone(r2, req, Value::Object(r2.newArray(std::move(arr))), std::nullopt);
+                  return Value::Object(req);
+                })));
+
+            stObj->defineData("delete", Value::Object(r.newNativeFunction(
+                "delete", [getTx, storeName, scheduleReqDone](Runtime& r2, Value, const std::vector<Value>& args) {
+                  auto* tx = getTx();
+                  JsObject* req = MakeIdbRequestObject(r2);
+                  if (!tx || args.empty()) {
+                    scheduleReqDone(r2, req, Value::Undefined(), std::nullopt);
+                    return Value::Object(req);
+                  }
+                  auto key = JsValueToIdbKey(args[0]);
+                  if (!key) {
+                    scheduleReqDone(r2, req, Value::Undefined(), "Invalid key");
+                    return Value::Object(req);
+                  }
+                  auto st = tx->remove(storeName, *key);
+                  scheduleReqDone(r2, req, Value::Undefined(),
+                                  st.ok() ? std::nullopt : std::optional<std::string>(st.message));
+                  return Value::Object(req);
+                })));
+
+            stObj->defineData("clear", Value::Object(r.newNativeFunction(
+                "clear", [getTx, storeName, scheduleReqDone](Runtime& r2, Value, const std::vector<Value>&) {
+                  auto* tx = getTx();
+                  JsObject* req = MakeIdbRequestObject(r2);
+                  if (!tx) {
+                    scheduleReqDone(r2, req, Value::Undefined(), "Transaction inactive");
+                    return Value::Object(req);
+                  }
+                  auto st = tx->clear(storeName);
+                  scheduleReqDone(r2, req, Value::Undefined(),
+                                  st.ok() ? std::nullopt : std::optional<std::string>(st.message));
+                  return Value::Object(req);
+                })));
+
+            stObj->defineData("count", Value::Object(r.newNativeFunction(
+                "count", [getTx, storeName, scheduleReqDone](Runtime& r2, Value, const std::vector<Value>& args) {
+                  auto* tx = getTx();
+                  JsObject* req = MakeIdbRequestObject(r2);
+                  std::optional<storage::idb::KeyRange> range;
+                  if (!args.empty()) range = ExtractIdbQueryRange(args[0]);
+                  size_t c = tx ? tx->count(storeName, range) : 0;
+                  scheduleReqDone(r2, req, Value::Number(static_cast<double>(c)), std::nullopt);
+                  return Value::Object(req);
+                })));
+
+            stObj->defineData("index", Value::Object(r.newNativeFunction(
+                "index", [getTx, storeName, scheduleReqDone](Runtime& r2, Value, const std::vector<Value>& args) {
+                  std::string idxName = args.empty() ? "" : args[0].toString();
+                  auto* idxObj = r2.newObject();
+                  idxObj->defineData("name", Value::String(idxName));
+                  idxObj->defineData("get", Value::Object(r2.newNativeFunction(
+                      "get", [getTx, storeName, idxName, scheduleReqDone](
+                                 Runtime& r3, Value, const std::vector<Value>& ia) {
+                        auto* tx = getTx();
+                        JsObject* req = MakeIdbRequestObject(r3);
+                        auto key = ia.empty() ? std::nullopt : JsValueToIdbKey(ia[0]);
+                        if (!tx || !key) {
+                          scheduleReqDone(r3, req, Value::Undefined(), std::nullopt);
+                          return Value::Object(req);
+                        }
+                        auto rec = tx->indexGet(storeName, idxName, *key);
+                        Value v = rec ? ParseStoredJsonOrString(r3, rec->valueJson)
+                                      : Value::Undefined();
+                        scheduleReqDone(r3, req, std::move(v), std::nullopt);
+                        return Value::Object(req);
+                      })));
+                  idxObj->defineData("getAll", Value::Object(r2.newNativeFunction(
+                      "getAll", [getTx, storeName, idxName, scheduleReqDone](
+                                    Runtime& r3, Value, const std::vector<Value>& ia) {
+                        auto* tx = getTx();
+                        JsObject* req = MakeIdbRequestObject(r3);
+                        std::optional<storage::idb::KeyRange> range;
+                        if (!ia.empty()) range = ExtractIdbQueryRange(ia[0]);
+                        std::vector<Value> out;
+                        if (tx) {
+                          for (const auto& rec : tx->indexGetAll(storeName, idxName, range)) {
+                            out.push_back(ParseStoredJsonOrString(r3, rec.valueJson));
+                          }
+                        }
+                        scheduleReqDone(r3, req, Value::Object(r3.newArray(std::move(out))),
+                                        std::nullopt);
+                        return Value::Object(req);
+                      })));
+                  return Value::Object(idxObj);
+                })));
+
+            return stObj;
+          };
+
+          auto* dbObj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+          dbObj->hostTag = "IDBDatabase";
+          dbObj->hostGetter = [binding, dbName, version](Runtime& r, const std::string& k) -> std::optional<Value> {
+            if (k == "name") return Value::String(binding->db ? binding->db->name() : dbName);
+            if (k == "version") {
+              return Value::Number(static_cast<double>(
+                  binding->db ? binding->db->version() : version));
+            }
+            if (k == "objectStoreNames") {
+              std::vector<Value> names;
+              if (binding->db) {
+                for (const auto& n : binding->db->objectStoreNames()) {
+                  names.push_back(Value::String(n));
+                }
+              }
+              return Value::Object(r.newArray(std::move(names)));
+            }
+            return std::nullopt;
+          };
+
+          dbObj->defineData("createObjectStore", Value::Object(mRt.newNativeFunction(
+              "createObjectStore", [binding, makeObjectStoreObj](
+                                       Runtime& r, Value, const std::vector<Value>& args) {
+                if (!binding->activeUpgradeTx || args.empty()) {
+                  r.throwError("InvalidStateError",
+                               "createObjectStore can only be called during onupgradeneeded");
+                }
+                std::string storeName = args[0].toString();
+                std::string keyPath;
+                bool autoInc = false;
+                if (args.size() >= 2 && args[1].isObject() && args[1].objVal) {
+                  Value kp = args[1].objVal->get("keyPath", &r, args[1].objVal);
+                  if (!kp.isNullish()) keyPath = kp.toString();
+                  autoInc = args[1].objVal->get("autoIncrement", &r, args[1].objVal).toBoolean();
+                }
+                auto st = binding->activeUpgradeTx->createObjectStore(storeName, keyPath, autoInc);
+                if (!st.ok()) r.throwError("ConstraintError", st.message);
+                return Value::Object(makeObjectStoreObj(
+                    r, nullptr, binding->activeUpgradeTx, storeName, nullptr, nullptr));
+              })));
+
+          dbObj->defineData("deleteObjectStore", Value::Object(mRt.newNativeFunction(
+              "deleteObjectStore", [binding](Runtime& r, Value, const std::vector<Value>& args) {
+                if (!binding->activeUpgradeTx || args.empty()) {
+                  r.throwError("InvalidStateError",
+                               "deleteObjectStore can only be called during onupgradeneeded");
+                }
+                auto st = binding->activeUpgradeTx->deleteObjectStore(args[0].toString());
+                if (!st.ok()) r.throwError("NotFoundError", st.message);
+                return Value::Undefined();
+              })));
+
+          dbObj->defineData("transaction", Value::Object(mRt.newNativeFunction(
+              "transaction", [binding, makeObjectStoreObj](
+                                 Runtime& r, Value, const std::vector<Value>& args) {
+                if (!binding->db || args.empty()) {
+                  r.throwError("InvalidStateError", "Database not ready");
+                }
+                std::vector<std::string> stores;
+                if (args[0].isObject() && args[0].objVal &&
+                    args[0].objVal->kind() == ObjectKind::Array) {
+                  for (const auto& el : args[0].objVal->elements) {
+                    stores.push_back(el.toString());
+                  }
+                } else {
+                  stores.push_back(args[0].toString());
+                }
+                storage::idb::TransactionMode mode = storage::idb::TransactionMode::ReadOnly;
+                std::string modeStr = "readonly";
+                if (args.size() >= 2 && !args[1].isUndefined()) {
+                  modeStr = ToLowerAscii(args[1].toString());
+                  if (modeStr == "readwrite") mode = storage::idb::TransactionMode::ReadWrite;
+                }
+                std::shared_ptr<storage::idb::IdbTransaction> txShared(
+                    binding->db->transaction(stores, mode));
+                auto pendingReqs = std::make_shared<int>(0);
+                auto* txObj = r.newObject();
+                txObj->defineData("mode", Value::String(modeStr));
+                txObj->defineData("oncomplete", Value::Null());
+                txObj->defineData("onabort", Value::Null());
+                txObj->defineData("objectStore", Value::Object(r.newNativeFunction(
+                    "objectStore", [txShared, pendingReqs, txObj, makeObjectStoreObj](
+                                       Runtime& r2, Value, const std::vector<Value>& sa) {
+                      if (sa.empty()) r2.throwError("NotFoundError", "Store name required");
+                      return Value::Object(makeObjectStoreObj(
+                          r2, txShared, nullptr, sa[0].toString(), pendingReqs, txObj));
+                    })));
+                txObj->defineData("commit", Value::Object(r.newNativeFunction(
+                    "commit", [txShared, txObj](Runtime& r2, Value, const std::vector<Value>&) {
+                      if (txShared->active()) {
+                        txShared->commit();
+                        Value onComp = txObj->get("oncomplete", &r2, txObj);
+                        if (onComp.isCallable()) r2.call(onComp, Value::Object(txObj), {});
+                      }
+                      return Value::Undefined();
+                    })));
+                txObj->defineData("abort", Value::Object(r.newNativeFunction(
+                    "abort", [txShared, txObj](Runtime& r2, Value, const std::vector<Value>&) {
+                      if (txShared->active()) {
+                        txShared->abort();
+                        Value onAb = txObj->get("onabort", &r2, txObj);
+                        if (onAb.isCallable()) r2.call(onAb, Value::Object(txObj), {});
+                      }
+                      return Value::Undefined();
+                    })));
+
+                // Авто-коммит пустой транзакции в конце микротаска
+                r.enqueueMicrotask([&r, txShared, pendingReqs, txObj]() {
+                  if (*pendingReqs == 0 && txShared->active()) {
+                    txShared->commit();
+                    Value onComp = txObj->get("oncomplete", &r, txObj);
+                    if (onComp.isCallable()) {
+                      auto* ev = r.newObject();
+                      ev->defineData("type", Value::String("complete"));
+                      ev->defineData("target", Value::Object(txObj));
+                      r.call(onComp, Value::Object(txObj), {Value::Object(ev)});
+                    }
+                  }
+                });
+                return Value::Object(txObj);
+              })));
+
+          dbObj->defineData("close", Value::Object(mRt.newNativeFunction(
+              "close", [](Runtime&, Value, const std::vector<Value>&) {
+                return Value::Undefined();
+              })));
+
+          auto openRes = factoryPtr->open(
+              origin, dbName, version,
+              [&](storage::idb::IdbTransaction& upTx, uint64_t oldV, uint64_t newV) {
+                binding->activeUpgradeTx = &upTx;
+                openReq->set("result", Value::Object(dbObj));
+                Value onUp = openReq->get("onupgradeneeded", &mRt, openReq);
+                if (onUp.isCallable()) {
+                  auto* ev = mRt.newObject();
+                  ev->defineData("type", Value::String("upgradeneeded"));
+                  ev->defineData("target", Value::Object(openReq));
+                  ev->defineData("oldVersion", Value::Number(static_cast<double>(oldV)));
+                  ev->defineData("newVersion", Value::Number(static_cast<double>(newV)));
+                  try {
+                    mRt.call(onUp, Value::Object(openReq), {Value::Object(ev)});
+                  } catch (const JsException&) {
+                    upTx.abort();
+                  }
+                }
+                binding->activeUpgradeTx = nullptr;
+              });
+
+          openReq->set("readyState", Value::String("done"));
+          if (!openRes.status.ok() || !openRes.database) {
+            openReq->set("error",
+                         Value::Object(mRt.newError("DOMException", openRes.status.message)));
+            FireIdbRequestEvent(mRt, openReq, "onerror");
+          } else {
+            binding->db = openRes.database;
+            openReq->set("result", Value::Object(dbObj));
+            FireIdbRequestEvent(mRt, openReq, "onsuccess");
+          }
+        });
+        return Value::Object(openReq);
+      })));
+
+  idbFactoryObj->defineData("deleteDatabase", Value::Object(mRt.newNativeFunction(
+      "deleteDatabase", [this, factoryPtr](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* req = MakeIdbRequestObject(rt);
+        std::string dbName = a.empty() ? "" : a[0].toString();
+        std::string origin = ParseJsUrl(mWindow.document().url).origin();
+        if (origin.empty() || origin == "null") origin = "null";
+        rt.enqueueMicrotask([this, factoryPtr, req, origin, dbName]() {
+          factoryPtr->deleteDatabase(origin, dbName);
+          req->set("readyState", Value::String("done"));
+          req->set("result", Value::Undefined());
+          FireIdbRequestEvent(mRt, req, "onsuccess");
+        });
+        return Value::Object(req);
+      })));
+  defGlobal("indexedDB", Value::Object(idbFactoryObj));
+
+  // 21. OfflineAudioContext (W3C Web Audio API поверх DSP-графа media::OfflineAudioContext)
+  defGlobal("OfflineAudioContext", Value::Object(mRt.newNativeFunction(
+      "OfflineAudioContext", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.size() < 3) {
+          rt.throwError("TypeError",
+                        "OfflineAudioContext requires (numberOfChannels, length, sampleRate)");
+        }
+        uint32_t channels = static_cast<uint32_t>(std::max(1.0, a[0].toNumber()));
+        size_t length = static_cast<size_t>(std::max(1.0, a[1].toNumber()));
+        uint32_t sampleRate = static_cast<uint32_t>(std::max(8000.0, a[2].toNumber()));
+        auto ctxPtr = std::make_shared<media::OfflineAudioContext>(channels, length, sampleRate);
+
+        auto wrapAudioNodeBase = [ctxPtr](Runtime& r, media::AudioNode* node,
+                                          const std::string& tag) -> JsObject* {
+          auto* obj = r.heap().allocate<JsObject>(ObjectKind::Host, r.objectProto());
+          obj->hostTag = "AudioNode";
+          obj->hostPtr = node;
+          obj->defineData("nodeType", Value::String(tag));
+          obj->defineData("connect", Value::Object(r.newNativeFunction(
+              "connect", [ctxPtr, node](Runtime& r2, Value, const std::vector<Value>& ca) {
+                if (ca.empty() || !ca[0].isObject() || !ca[0].objVal ||
+                    ca[0].objVal->hostTag != "AudioNode" || !ca[0].objVal->hostPtr) {
+                  r2.throwError("TypeError", "AudioNode.connect requires a target AudioNode");
+                }
+                auto* dst = static_cast<media::AudioNode*>(ca[0].objVal->hostPtr);
+                node->connect(dst);
+                return ca[0];
+              })));
+          return obj;
+        };
+
+        auto* destObj = wrapAudioNodeBase(rt, ctxPtr->destination(), "AudioDestinationNode");
+        auto* ctxObj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+        ctxObj->hostTag = "OfflineAudioContext";
+        ctxObj->hostPtr = ctxPtr.get();
+        ctxObj->defineData("sampleRate", Value::Number(static_cast<double>(sampleRate)));
+        ctxObj->defineData("length", Value::Number(static_cast<double>(length)));
+        ctxObj->defineData("destination", Value::Object(destObj));
+
+        ctxObj->defineData("createOscillator", Value::Object(rt.newNativeFunction(
+            "createOscillator", [ctxPtr, wrapAudioNodeBase](Runtime& r, Value, const std::vector<Value>&) {
+              auto* osc = ctxPtr->createOscillator(media::OscillatorType::Sine, 440.0);
+              auto* obj = wrapAudioNodeBase(r, osc, "OscillatorNode");
+              auto* freqParam = MakeAudioParam(
+                  r, ctxPtr, [osc]() { return osc->frequencyHz; },
+                  [osc](double v) { osc->frequencyHz = v; });
+              auto* detuneParam = MakeAudioParam(
+                  r, ctxPtr, [osc]() { return osc->detuneCents; },
+                  [osc](double v) { osc->detuneCents = v; });
+              obj->defineData("frequency", Value::Object(freqParam));
+              obj->defineData("detune", Value::Object(detuneParam));
+              obj->hostGetter = [ctxPtr, osc](Runtime&, const std::string& k) -> std::optional<Value> {
+                if (k == "type") {
+                  switch (osc->type) {
+                    case media::OscillatorType::Sine: return Value::String("sine");
+                    case media::OscillatorType::Square: return Value::String("square");
+                    case media::OscillatorType::Sawtooth: return Value::String("sawtooth");
+                    case media::OscillatorType::Triangle: return Value::String("triangle");
+                  }
+                }
+                return std::nullopt;
+              };
+              obj->hostSetter = [ctxPtr, osc](Runtime&, const std::string& k, const Value& v) -> bool {
+                if (k == "type") {
+                  std::string t = ToLowerAscii(v.toString());
+                  if (t == "sine") osc->type = media::OscillatorType::Sine;
+                  else if (t == "square") osc->type = media::OscillatorType::Square;
+                  else if (t == "sawtooth") osc->type = media::OscillatorType::Sawtooth;
+                  else if (t == "triangle") osc->type = media::OscillatorType::Triangle;
+                  return true;
+                }
+                return false;
+              };
+              obj->defineData("start", Value::Object(r.newNativeFunction(
+                  "start", [](Runtime&, Value, const std::vector<Value>&) {
+                    return Value::Undefined();
+                  })));
+              obj->defineData("stop", Value::Object(r.newNativeFunction(
+                  "stop", [](Runtime&, Value, const std::vector<Value>&) {
+                    return Value::Undefined();
+                  })));
+              return Value::Object(obj);
+            })));
+
+        ctxObj->defineData("createGain", Value::Object(rt.newNativeFunction(
+            "createGain", [ctxPtr, wrapAudioNodeBase](Runtime& r, Value, const std::vector<Value>&) {
+              auto* gn = ctxPtr->createGain(1.0f);
+              auto* obj = wrapAudioNodeBase(r, gn, "GainNode");
+              auto* gainParam = MakeAudioParam(
+                  r, ctxPtr, [gn]() { return static_cast<double>(gn->gain); },
+                  [gn](double v) { gn->gain = static_cast<float>(v); });
+              obj->defineData("gain", Value::Object(gainParam));
+              return Value::Object(obj);
+            })));
+
+        ctxObj->defineData("createBiquadFilter", Value::Object(rt.newNativeFunction(
+            "createBiquadFilter", [ctxPtr, wrapAudioNodeBase](Runtime& r, Value, const std::vector<Value>&) {
+              auto* flt = ctxPtr->createBiquadFilter(media::BiquadFilterType::LowPass, 350.0, 1.0);
+              auto* obj = wrapAudioNodeBase(r, flt, "BiquadFilterNode");
+              auto* freqParam = MakeAudioParam(
+                  r, ctxPtr, [flt]() { return flt->frequencyHz; },
+                  [flt](double v) { flt->frequencyHz = v; flt->updateCoefficients(); });
+              auto* qParam = MakeAudioParam(
+                  r, ctxPtr, [flt]() { return flt->qFactor; },
+                  [flt](double v) { flt->qFactor = v; flt->updateCoefficients(); });
+              obj->defineData("frequency", Value::Object(freqParam));
+              obj->defineData("Q", Value::Object(qParam));
+              obj->hostGetter = [ctxPtr, flt](Runtime&, const std::string& k) -> std::optional<Value> {
+                if (k == "type") {
+                  switch (flt->type) {
+                    case media::BiquadFilterType::LowPass: return Value::String("lowpass");
+                    case media::BiquadFilterType::HighPass: return Value::String("highpass");
+                    case media::BiquadFilterType::BandPass: return Value::String("bandpass");
+                    case media::BiquadFilterType::Notch: return Value::String("notch");
+                  }
+                }
+                return std::nullopt;
+              };
+              obj->hostSetter = [ctxPtr, flt](Runtime&, const std::string& k, const Value& v) -> bool {
+                if (k == "type") {
+                  std::string t = ToLowerAscii(v.toString());
+                  if (t == "lowpass") flt->type = media::BiquadFilterType::LowPass;
+                  else if (t == "highpass") flt->type = media::BiquadFilterType::HighPass;
+                  else if (t == "bandpass") flt->type = media::BiquadFilterType::BandPass;
+                  else if (t == "notch") flt->type = media::BiquadFilterType::Notch;
+                  flt->updateCoefficients();
+                  return true;
+                }
+                return false;
+              };
+              return Value::Object(obj);
+            })));
+
+        ctxObj->defineData("createDelay", Value::Object(rt.newNativeFunction(
+            "createDelay", [ctxPtr, wrapAudioNodeBase](Runtime& r, Value, const std::vector<Value>& da) {
+              double maxDelay = (!da.empty() && !da[0].isUndefined()) ? da[0].toNumber() : 1.0;
+              auto* del = ctxPtr->createDelay(0.0, std::max(0.01, maxDelay));
+              auto* obj = wrapAudioNodeBase(r, del, "DelayNode");
+              auto* dtParam = MakeAudioParam(
+                  r, ctxPtr, [del]() { return del->delaySeconds; },
+                  [del](double v) { del->delaySeconds = std::max(0.0, v); });
+              obj->defineData("delayTime", Value::Object(dtParam));
+              return Value::Object(obj);
+            })));
+
+        ctxObj->defineData("createStereoPanner", Value::Object(rt.newNativeFunction(
+            "createStereoPanner", [ctxPtr, wrapAudioNodeBase](Runtime& r, Value, const std::vector<Value>&) {
+              auto* pan = ctxPtr->createStereoPanner(0.0f);
+              auto* obj = wrapAudioNodeBase(r, pan, "StereoPannerNode");
+              auto* panParam = MakeAudioParam(
+                  r, ctxPtr, [pan]() { return static_cast<double>(pan->pan); },
+                  [pan](double v) { pan->pan = static_cast<float>(std::clamp(v, -1.0, 1.0)); });
+              obj->defineData("pan", Value::Object(panParam));
+              return Value::Object(obj);
+            })));
+
+        ctxObj->defineData("createAnalyser", Value::Object(rt.newNativeFunction(
+            "createAnalyser", [ctxPtr, wrapAudioNodeBase](Runtime& r, Value, const std::vector<Value>& aa) {
+              size_t fftSz = (!aa.empty() && !aa[0].isUndefined())
+                                 ? static_cast<size_t>(std::max(32.0, aa[0].toNumber()))
+                                 : 1024;
+              auto* an = ctxPtr->createAnalyser(fftSz);
+              auto* obj = wrapAudioNodeBase(r, an, "AnalyserNode");
+              obj->defineData("fftSize", Value::Number(static_cast<double>(an->fftSize())));
+              obj->defineData("frequencyBinCount",
+                              Value::Number(static_cast<double>(an->fftSize() / 2)));
+              obj->defineData("getFloatFrequencyData", Value::Object(r.newNativeFunction(
+                  "getFloatFrequencyData", [ctxPtr, an](Runtime&, Value, const std::vector<Value>& fa) {
+                    if (fa.empty() || !fa[0].isObject() || !fa[0].objVal ||
+                        fa[0].objVal->kind() != ObjectKind::TypedArray ||
+                        fa[0].objVal->typedArrayKind != TypedArrayKind::Float32) {
+                      return Value::Undefined();
+                    }
+                    auto spec = an->getFloatFrequencyData();
+                    size_t dstFloats = fa[0].objVal->rawBytes.size() / sizeof(float);
+                    size_t n = std::min(spec.size(), dstFloats);
+                    if (n > 0) {
+                      std::memcpy(fa[0].objVal->rawBytes.data(), spec.data(), n * sizeof(float));
+                    }
+                    return Value::Undefined();
+                  })));
+              return Value::Object(obj);
+            })));
+
+        ctxObj->defineData("startRendering", Value::Object(rt.newNativeFunction(
+            "startRendering", [ctxPtr](Runtime& r, Value, const std::vector<Value>&) {
+              JsObject* prom = r.newPromise();
+              auto rendered = std::make_shared<media::AudioBuffer>(ctxPtr->startRendering());
+              auto* bufObj = r.newObject();
+              bufObj->defineData("sampleRate",
+                                 Value::Number(static_cast<double>(rendered->sampleRate)));
+              bufObj->defineData("length", Value::Number(static_cast<double>(rendered->length)));
+              bufObj->defineData("numberOfChannels",
+                                 Value::Number(static_cast<double>(rendered->channels)));
+              bufObj->defineData("duration", Value::Number(rendered->durationSeconds()));
+              bufObj->defineData("getChannelData", Value::Object(r.newNativeFunction(
+                  "getChannelData", [rendered](Runtime& r2, Value, const std::vector<Value>& ca) {
+                    size_t ch = ca.empty() ? 0 : static_cast<size_t>(std::max(0.0, ca[0].toNumber()));
+                    if (ch >= rendered->channelData.size()) {
+                      r2.throwError("IndexSizeError", "AudioBuffer channel index out of range");
+                    }
+                    const auto& samples = rendered->channelData[ch];
+                    auto* f32 = r2.newTypedArray(TypedArrayKind::Float32, samples.size());
+                    if (!samples.empty()) {
+                      std::memcpy(f32->rawBytes.data(), samples.data(),
+                                  samples.size() * sizeof(float));
+                    }
+                    return Value::Object(f32);
+                  })));
+              r.resolvePromise(prom, Value::Object(bufObj));
+              return Value::Object(prom);
+            })));
+
+        return Value::Object(ctxObj);
       })));
 }
 

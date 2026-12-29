@@ -90,9 +90,26 @@ JsObject* Runtime::newRegExp(std::string pattern, std::string flags) {
 JsObject* Runtime::newTypedArray(TypedArrayKind kind, size_t length) {
   auto* ta = mHeap.allocate<JsObject>(ObjectKind::TypedArray, mTypedArrayProto);
   ta->typedArrayKind = kind;
-  size_t elemSz = (kind == TypedArrayKind::Uint8)   ? 1
-                  : (kind == TypedArrayKind::Float64) ? 8
-                                                      : 4;
+  size_t elemSz = 1;
+  switch (kind) {
+    case TypedArrayKind::Uint8:
+    case TypedArrayKind::Int8:
+    case TypedArrayKind::Uint8Clamped:
+      elemSz = 1;
+      break;
+    case TypedArrayKind::Int16:
+    case TypedArrayKind::Uint16:
+      elemSz = 2;
+      break;
+    case TypedArrayKind::Int32:
+    case TypedArrayKind::Uint32:
+    case TypedArrayKind::Float32:
+      elemSz = 4;
+      break;
+    case TypedArrayKind::Float64:
+      elemSz = 8;
+      break;
+  }
   ta->rawBytes.assign(length * elemSz, 0);
   return ta;
 }
@@ -332,6 +349,55 @@ bool Runtime::instanceOf(const Value& lhs, const Value& rhs) {
   return false;
 }
 
+std::vector<Value> Runtime::iterateToVector(const Value& iterable) {
+  std::vector<Value> elems;
+  if (iterable.isObject()) {
+    JsObject* obj = iterable.objVal;
+    // Сначала проверяем пользовательский протокол [Symbol.iterator]() (ES2015 §7.4)
+    Value iterFn = obj->get("Symbol(Symbol.iterator)", this, obj);
+    if (iterFn.isCallable()) {
+      Value iter = call(iterFn, iterable, {});
+      if (iter.isObject()) {
+        for (size_t guard = 0; guard < 65536; ++guard) {
+          Value nextFn = iter.objVal->get("next", this, iter.objVal);
+          if (!nextFn.isCallable()) break;
+          Value step = call(nextFn, iter, {});
+          if (!step.isObject()) break;
+          if (step.objVal->get("done", this, step.objVal).toBoolean()) break;
+          elems.push_back(step.objVal->get("value", this, step.objVal));
+        }
+      }
+      return elems;
+    }
+    if (obj->kind() == ObjectKind::Array) {
+      return obj->elements;
+    }
+    if (obj->kind() == ObjectKind::Set) {
+      return obj->setEntries;
+    }
+    if (obj->kind() == ObjectKind::Map) {
+      for (const auto& [k, v] : obj->mapEntries) {
+        elems.push_back(Value::Object(newArray({k, v})));
+      }
+      return elems;
+    }
+    if (obj->kind() == ObjectKind::TypedArray) {
+      size_t len = obj->get("length", this, obj).toUint32();
+      elems.reserve(len);
+      for (size_t i = 0; i < len; ++i) {
+        elems.push_back(obj->get(std::to_string(i), this, obj));
+      }
+      return elems;
+    }
+  } else if (iterable.isString()) {
+    elems.reserve(iterable.strVal.size());
+    for (char ch : iterable.strVal) {
+      elems.push_back(Value::String(std::string(1, ch)));
+    }
+  }
+  return elems;
+}
+
 void Runtime::TraceAllRoots(const std::function<void(GcCell*)>& mark) {
   mark(mGlobalObj);
   mark(mGlobalEnv);
@@ -388,6 +454,17 @@ Value Runtime::call(const Value& callee, const Value& thisVal,
     throwError("TypeError", callee.toString() + " is not a function");
   }
   JsObject* fn = callee.objVal;
+  if (fn->kind() == ObjectKind::Proxy && fn->proxyTarget) {
+    if (fn->proxyHandler) {
+      Value trap = fn->proxyHandler->get("apply", this, fn->proxyHandler);
+      if (trap.isCallable()) {
+        return call(trap, Value::Object(fn->proxyHandler),
+                    {Value::Object(fn->proxyTarget), thisVal,
+                     Value::Object(newArray(args))});
+      }
+    }
+    return call(Value::Object(fn->proxyTarget), thisVal, args);
+  }
   if (fn->kind() == ObjectKind::NativeFunction) {
     return fn->nativeFn(*this, thisVal, args);
   }
@@ -443,6 +520,17 @@ Value Runtime::construct(const Value& ctor, const std::vector<Value>& args) {
     throwError("TypeError", ctor.toString() + " is not a constructor");
   }
   JsObject* ctorObj = ctor.objVal;
+  if (ctorObj->kind() == ObjectKind::Proxy && ctorObj->proxyTarget) {
+    if (ctorObj->proxyHandler) {
+      Value trap = ctorObj->proxyHandler->get("construct", this, ctorObj->proxyHandler);
+      if (trap.isCallable()) {
+        return call(trap, Value::Object(ctorObj->proxyHandler),
+                    {Value::Object(ctorObj->proxyTarget),
+                     Value::Object(newArray(args)), ctor});
+      }
+    }
+    return construct(Value::Object(ctorObj->proxyTarget), args);
+  }
   Value protoVal = ctorObj->get("prototype", this, ctorObj);
   JsObject* proto = protoVal.isObject() ? protoVal.objVal : mObjectProto;
   JsObject* instance = newObject(proto);
@@ -654,19 +742,9 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
           Value src = popVal();
           Value& arr = mStack.back();
           if (arr.isObject() && arr.objVal->kind() == ObjectKind::Array) {
-            if (src.isObject() && src.objVal->kind() == ObjectKind::Array) {
-              for (const auto& el : src.objVal->elements) {
-                arr.objVal->elements.push_back(el);
-              }
-            } else if (src.isObject() && src.objVal->kind() == ObjectKind::Set) {
-              for (const auto& el : src.objVal->setEntries) {
-                arr.objVal->elements.push_back(el);
-              }
-            } else if (src.isString()) {
-              for (char ch : src.strVal) {
-                arr.objVal->elements.push_back(Value::String(std::string(1, ch)));
-              }
-            }
+            auto elems = iterateToVector(src);
+            arr.objVal->elements.insert(arr.objVal->elements.end(),
+                                        elems.begin(), elems.end());
           }
           break;
         }
@@ -730,15 +808,16 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
           const std::string& key =
               f.chunk->constants[static_cast<size_t>(ins.operand)].strVal;
           Value obj = popVal();
-          bool ok = obj.isObject() ? obj.objVal->deleteProperty(key) : true;
+          bool ok = obj.isObject() ? obj.objVal->deleteProperty(key, this) : true;
           mStack.push_back(Value::Bool(ok));
           break;
         }
         case OpCode::DeleteElem: {
           Value key = popVal();
           Value obj = popVal();
-          bool ok =
-              obj.isObject() ? obj.objVal->deleteProperty(key.toString()) : true;
+          bool ok = obj.isObject()
+                        ? obj.objVal->deleteProperty(key.toString(), this)
+                        : true;
           mStack.push_back(Value::Bool(ok));
           break;
         }
@@ -987,7 +1066,7 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
           if (!obj.isObject()) {
             throwError("TypeError", "Cannot use 'in' operator on non-object");
           }
-          mStack.push_back(Value::Bool(obj.objVal->hasProperty(key.toString())));
+          mStack.push_back(Value::Bool(obj.objVal->hasProperty(key.toString(), this)));
           break;
         }
         case OpCode::InstanceOf: {
@@ -1122,29 +1201,7 @@ Value Runtime::ExecuteChunk(std::shared_ptr<BytecodeChunk> chunk,
         }
         case OpCode::ToArrayIter: {
           Value it = popVal();
-          std::vector<Value> elems;
-          if (it.isObject()) {
-            if (it.objVal->kind() == ObjectKind::Array) {
-              elems = it.objVal->elements;
-            } else if (it.objVal->kind() == ObjectKind::Set) {
-              elems = it.objVal->setEntries;
-            } else if (it.objVal->kind() == ObjectKind::Map) {
-              for (const auto& [k, v] : it.objVal->mapEntries) {
-                elems.push_back(Value::Object(newArray({k, v})));
-              }
-            } else if (it.objVal->kind() == ObjectKind::TypedArray) {
-              size_t len = it.objVal->get("length", this, it.objVal).toUint32();
-              for (size_t i = 0; i < len; ++i) {
-                elems.push_back(
-                    it.objVal->get(std::to_string(i), this, it.objVal));
-              }
-            }
-          } else if (it.isString()) {
-            for (char ch : it.strVal) {
-              elems.push_back(Value::String(std::string(1, ch)));
-            }
-          }
-          mStack.push_back(Value::Object(newArray(std::move(elems))));
+          mStack.push_back(Value::Object(newArray(iterateToVector(it))));
           break;
         }
       }

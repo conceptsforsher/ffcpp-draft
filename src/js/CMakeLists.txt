@@ -17,9 +17,11 @@ target_include_directories(js
 target_link_libraries(js
     PUBLIC
         dom
+        media
         network
         platform
         security
+        storage
         wasm
     PRIVATE
         ffcpp_warnings

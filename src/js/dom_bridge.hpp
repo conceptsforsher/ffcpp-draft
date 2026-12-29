@@ -16,6 +16,7 @@
 
 #include "dom/dom.hpp"
 #include "js/vm.hpp"
+#include "storage/indexed_db.hpp"
 
 namespace js {
 
@@ -41,6 +42,7 @@ using FetchHandler = std::function<FetchResponse(const FetchRequest&)>;
 class DomBridge {
  public:
   DomBridge(Runtime& rt, dom::Window& window);
+  ~DomBridge();
 
   // Подключение сетевого обработчика для глобальной функции fetch().
   void setFetchHandler(FetchHandler handler) { mFetchHandler = std::move(handler); }
@@ -69,6 +71,8 @@ class DomBridge {
   std::unordered_map<dom::Node*, JsObject*> mNodeCache;
   std::shared_ptr<std::unordered_map<dom::Node*, std::unique_ptr<dom::Node>>>
       mDetachedPool;
+  std::vector<std::shared_ptr<dom::MutationObserver>> mOwnedObservers;
+  std::shared_ptr<storage::idb::IdbFactory> mIdbFactory;
 };
 
 }  // namespace js

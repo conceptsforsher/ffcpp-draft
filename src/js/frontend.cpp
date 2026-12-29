@@ -999,13 +999,13 @@ class Compiler {
     expect(TokKind::LParen);
     mChunk->emit(OpCode::PushScope, 0, 0, ln);
 
-    // Определяем, является ли цикл for..of / for..in
+    // Определяем, является ли цикл for..of / for..in (включая деструктуризацию [k, v] / {a, b})
     size_t savePos = mPos;
     bool isForOfIn = false;
     bool isForIn = false;
     uint8_t declFlags = 0;
     bool hasDecl = false;
-    std::string iterVar;
+    size_t patternStart = 0;
 
     if (at(TokKind::KwLet) || at(TokKind::KwConst) || at(TokKind::KwVar)) {
       hasDecl = true;
@@ -1013,12 +1013,16 @@ class Compiler {
       else if (at(TokKind::KwVar)) declFlags = 2;
       advance();
     }
-    if (at(TokKind::Ident) &&
-        (peek().kind == TokKind::KwOf || peek().kind == TokKind::KwIn)) {
-      iterVar = advance().text;
-      isForIn = (cur().kind == TokKind::KwIn);
-      advance();  // 'of' / 'in'
-      isForOfIn = true;
+    if (at(TokKind::Ident) || at(TokKind::LBracket) || at(TokKind::LBrace)) {
+      patternStart = mPos;
+      skipPattern();
+      if (at(TokKind::KwOf) || at(TokKind::KwIn)) {
+        isForIn = at(TokKind::KwIn);
+        advance();  // 'of' / 'in'
+        isForOfIn = true;
+      } else {
+        mPos = savePos;
+      }
     } else {
       mPos = savePos;
     }
@@ -1026,6 +1030,7 @@ class Compiler {
     if (isForOfIn) {
       compileExpression();
       expect(TokKind::RParen);
+      size_t bodyStartPos = mPos;
       mChunk->emit(isForIn ? OpCode::GetKeysArray : OpCode::ToArrayIter, 0, 0, ln);
       std::string arrVar = "__iter_" + std::to_string(mTempCounter++);
       std::string idxVar = "__idx_" + std::to_string(mTempCounter++);
@@ -1044,12 +1049,9 @@ class Compiler {
       mChunk->emit(OpCode::GetVar, mChunk->addString(arrVar), 0, ln);
       mChunk->emit(OpCode::GetVar, mChunk->addString(idxVar), 0, ln);
       mChunk->emit(OpCode::GetElem, 0, 0, ln);
-      if (hasDecl) {
-        mChunk->emit(OpCode::DeclareVar, mChunk->addString(iterVar), declFlags, ln);
-      } else {
-        mChunk->emit(OpCode::SetVar, mChunk->addString(iterVar), 0, ln);
-        mChunk->emit(OpCode::Pop, 0, 0, ln);
-      }
+      mPos = patternStart;
+      compileBindingPattern(declFlags, hasDecl);
+      mPos = bodyStartPos;
 
       mLoops.push_back({-1, {}, {}, false});
       compileStatement(false);

@@ -148,11 +148,15 @@ class MutationObserver {
   using Callback = std::function<void(const std::vector<MutationRecord>&)>;
 
   explicit MutationObserver(Callback cb) : mCallback(std::move(cb)) {}
+  ~MutationObserver();
 
   void observe(Node* target, MutationObserverInit options);
   void disconnect();
   std::vector<MutationRecord> takeRecords();
   void deliverPending();
+
+  void setOnEnqueue(std::function<void()> hook) { mOnEnqueue = std::move(hook); }
+  void detachDocument(Document* doc);
 
   void enqueue(MutationRecord rec);
   bool matchesTarget(const Node* node, std::string_view mutationType) const;
@@ -163,6 +167,7 @@ class MutationObserver {
     MutationObserverInit options;
   };
   Callback mCallback;
+  std::function<void()> mOnEnqueue;
   std::vector<Registration> mRegistrations;
   std::vector<MutationRecord> mQueue;
 };
@@ -447,6 +452,7 @@ class Element : public Node {
 class Document : public Node {
  public:
   Document();
+  ~Document() override;
 
   std::string nodeName() const override { return "#document"; }
   std::unique_ptr<Node> cloneNode(bool deep) const override;

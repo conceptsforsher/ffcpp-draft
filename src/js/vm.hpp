@@ -82,10 +82,11 @@ class Runtime {
   void clearTimeout(uint64_t id);
   size_t runAllTimers(size_t maxIterations = 256);
 
-  // Доступ к свойствам любого значения (включая boxing String/Number/Boolean).
+  // Доступ к свойствам любого значения (включая boxing String/Number/Boolean) и протокол итерации.
   Value getProperty(const Value& target, const std::string& key);
   void setProperty(const Value& target, const std::string& key, Value val);
   bool instanceOf(const Value& lhs, const Value& rhs);
+  std::vector<Value> iterateToVector(const Value& iterable);
 
   // Сборка мусора Mark-Sweep с защитой временных корней.
   size_t collectGarbage();
@@ -157,7 +158,8 @@ class Runtime {
   std::vector<std::function<void()>> mMicrotasks;
   std::vector<TimerEntry> mTimers;
   uint64_t mNextTimerId{1};
-  uint64_t mNextSymbolId{1};
+  uint64_t mNextSymbolId{100};
+  std::unordered_map<std::string, uint64_t> mSymbolRegistry;
   uint64_t mStepLimit{5000000};
   uint64_t mExecutedSteps{0};
 };

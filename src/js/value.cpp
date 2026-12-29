@@ -60,10 +60,19 @@ std::string NumberToString(double n) {
 
 size_t TypedArrayElementSize(TypedArrayKind k) noexcept {
   switch (k) {
-    case TypedArrayKind::Uint8: return 1;
-    case TypedArrayKind::Int32: return 4;
-    case TypedArrayKind::Float32: return 4;
-    case TypedArrayKind::Float64: return 8;
+    case TypedArrayKind::Uint8:
+    case TypedArrayKind::Int8:
+    case TypedArrayKind::Uint8Clamped:
+      return 1;
+    case TypedArrayKind::Int16:
+    case TypedArrayKind::Uint16:
+      return 2;
+    case TypedArrayKind::Int32:
+    case TypedArrayKind::Uint32:
+    case TypedArrayKind::Float32:
+      return 4;
+    case TypedArrayKind::Float64:
+      return 8;
   }
   return 1;
 }
@@ -77,6 +86,9 @@ size_t TypedArrayElementSize(TypedArrayKind k) noexcept {
 bool Value::isCallable() const noexcept {
   if (!isObject()) return false;
   auto k = objVal->kind();
+  if (k == ObjectKind::Proxy) {
+    return objVal->proxyTarget && Value::Object(objVal->proxyTarget).isCallable();
+  }
   return k == ObjectKind::Function || k == ObjectKind::NativeFunction;
 }
 
@@ -352,7 +364,18 @@ bool JsObject::hasOwn(const std::string& key) const {
   return mProps.find(key) != mProps.end();
 }
 
-bool JsObject::hasProperty(const std::string& key) const {
+bool JsObject::hasProperty(const std::string& key, Runtime* rt) const {
+  if (mKind == ObjectKind::Proxy && proxyTarget) {
+    if (proxyHandler && rt) {
+      Value trap = proxyHandler->get("has", rt, proxyHandler);
+      if (trap.isCallable()) {
+        return rt->call(trap, Value::Object(proxyHandler),
+                        {Value::Object(proxyTarget), Value::String(key)})
+            .toBoolean();
+      }
+    }
+    return proxyTarget->hasProperty(key, rt);
+  }
   for (const JsObject* cur = this; cur != nullptr; cur = cur->mPrototype) {
     if (cur->hasOwn(key)) return true;
   }
@@ -374,6 +397,18 @@ Value JsObject::get(const std::string& key, Runtime* rt,
                     JsObject* receiver) const {
   if (!receiver) receiver = const_cast<JsObject*>(this);
 
+  if (mKind == ObjectKind::Proxy && proxyTarget) {
+    if (proxyHandler && rt) {
+      Value trap = proxyHandler->get("get", rt, proxyHandler);
+      if (trap.isCallable()) {
+        return rt->call(trap, Value::Object(proxyHandler),
+                        {Value::Object(proxyTarget), Value::String(key),
+                         Value::Object(receiver)});
+      }
+    }
+    return proxyTarget->get(key, rt, receiver);
+  }
+
   if (mKind == ObjectKind::Array) {
     if (key == "length") {
       return Value::Number(static_cast<double>(elements.size()));
@@ -387,14 +422,33 @@ Value JsObject::get(const std::string& key, Runtime* rt,
     size_t len = rawBytes.size() / elemSz;
     if (key == "length") return Value::Number(static_cast<double>(len));
     if (key == "byteLength") return Value::Number(static_cast<double>(rawBytes.size()));
+    if (key == "BYTES_PER_ELEMENT") return Value::Number(static_cast<double>(elemSz));
     size_t idx = 0;
     if (ParseArrayIndex(key, idx) && idx < len) {
       const uint8_t* p = rawBytes.data() + idx * elemSz;
       switch (typedArrayKind) {
         case TypedArrayKind::Uint8:
+        case TypedArrayKind::Uint8Clamped:
           return Value::Number(static_cast<double>(*p));
+        case TypedArrayKind::Int8:
+          return Value::Number(static_cast<double>(static_cast<int8_t>(*p)));
+        case TypedArrayKind::Int16: {
+          int16_t v = 0;
+          std::memcpy(&v, p, sizeof(v));
+          return Value::Number(static_cast<double>(v));
+        }
+        case TypedArrayKind::Uint16: {
+          uint16_t v = 0;
+          std::memcpy(&v, p, sizeof(v));
+          return Value::Number(static_cast<double>(v));
+        }
         case TypedArrayKind::Int32: {
           int32_t v = 0;
+          std::memcpy(&v, p, sizeof(v));
+          return Value::Number(static_cast<double>(v));
+        }
+        case TypedArrayKind::Uint32: {
+          uint32_t v = 0;
           std::memcpy(&v, p, sizeof(v));
           return Value::Number(static_cast<double>(v));
         }
@@ -438,8 +492,22 @@ Value JsObject::get(const std::string& key, Runtime* rt,
 
 bool JsObject::set(const std::string& key, Value val, Runtime* rt,
                    JsObject* receiver) {
-  if (mFrozen) return false;
   if (!receiver) receiver = this;
+
+  if (mKind == ObjectKind::Proxy && proxyTarget) {
+    if (proxyHandler && rt) {
+      Value trap = proxyHandler->get("set", rt, proxyHandler);
+      if (trap.isCallable()) {
+        return rt->call(trap, Value::Object(proxyHandler),
+                        {Value::Object(proxyTarget), Value::String(key),
+                         std::move(val), Value::Object(receiver)})
+            .toBoolean();
+      }
+    }
+    return proxyTarget->set(key, std::move(val), rt, receiver);
+  }
+
+  if (mFrozen) return false;
 
   if (mKind == ObjectKind::Array) {
     if (key == "length") {
@@ -462,12 +530,38 @@ bool JsObject::set(const std::string& key, Value val, Runtime* rt,
       uint8_t* p = rawBytes.data() + idx * elemSz;
       switch (typedArrayKind) {
         case TypedArrayKind::Uint8: {
-          uint8_t v = static_cast<uint8_t>(val.toUint32() & 0xFFU);
-          *p = v;
+          *p = static_cast<uint8_t>(val.toUint32() & 0xFFU);
+          break;
+        }
+        case TypedArrayKind::Int8: {
+          int8_t v = static_cast<int8_t>(val.toInt32());
+          *p = static_cast<uint8_t>(v);
+          break;
+        }
+        case TypedArrayKind::Uint8Clamped: {
+          double d = val.toNumber();
+          if (std::isnan(d) || d <= 0.0) *p = 0;
+          else if (d >= 255.0) *p = 255;
+          else *p = static_cast<uint8_t>(std::llround(d));
+          break;
+        }
+        case TypedArrayKind::Int16: {
+          int16_t v = static_cast<int16_t>(val.toInt32());
+          std::memcpy(p, &v, sizeof(v));
+          break;
+        }
+        case TypedArrayKind::Uint16: {
+          uint16_t v = static_cast<uint16_t>(val.toUint32() & 0xFFFFU);
+          std::memcpy(p, &v, sizeof(v));
           break;
         }
         case TypedArrayKind::Int32: {
           int32_t v = val.toInt32();
+          std::memcpy(p, &v, sizeof(v));
+          break;
+        }
+        case TypedArrayKind::Uint32: {
+          uint32_t v = val.toUint32();
           std::memcpy(p, &v, sizeof(v));
           break;
         }
@@ -542,7 +636,18 @@ void JsObject::defineAccessor(const std::string& key, JsObject* getter,
   defineProperty(key, std::move(d));
 }
 
-bool JsObject::deleteProperty(const std::string& key) {
+bool JsObject::deleteProperty(const std::string& key, Runtime* rt) {
+  if (mKind == ObjectKind::Proxy && proxyTarget) {
+    if (proxyHandler && rt) {
+      Value trap = proxyHandler->get("deleteProperty", rt, proxyHandler);
+      if (trap.isCallable()) {
+        return rt->call(trap, Value::Object(proxyHandler),
+                        {Value::Object(proxyTarget), Value::String(key)})
+            .toBoolean();
+      }
+    }
+    return proxyTarget->deleteProperty(key, rt);
+  }
   if (mFrozen) return false;
   if (mKind == ObjectKind::Array) {
     size_t idx = 0;
@@ -561,6 +666,9 @@ bool JsObject::deleteProperty(const std::string& key) {
 }
 
 std::vector<std::string> JsObject::ownEnumerableKeys() const {
+  if (mKind == ObjectKind::Proxy && proxyTarget) {
+    return proxyTarget->ownEnumerableKeys();
+  }
   std::vector<std::string> out;
   if (mKind == ObjectKind::Array) {
     for (size_t i = 0; i < elements.size(); ++i) {
@@ -579,7 +687,24 @@ std::vector<std::string> JsObject::ownEnumerableKeys() const {
   return out;
 }
 
-std::vector<std::string> JsObject::ownKeys() const {
+std::vector<std::string> JsObject::ownKeys(Runtime* rt) const {
+  if (mKind == ObjectKind::Proxy && proxyTarget) {
+    if (proxyHandler && rt) {
+      Value trap = proxyHandler->get("ownKeys", rt, proxyHandler);
+      if (trap.isCallable()) {
+        Value res = rt->call(trap, Value::Object(proxyHandler),
+                             {Value::Object(proxyTarget)});
+        std::vector<std::string> keys;
+        if (res.isObject() && res.objVal->kind() == ObjectKind::Array) {
+          for (const auto& el : res.objVal->elements) {
+            keys.push_back(el.toString());
+          }
+        }
+        return keys;
+      }
+    }
+    return proxyTarget->ownKeys(rt);
+  }
   std::vector<std::string> out;
   if (mKind == ObjectKind::Array) {
     for (size_t i = 0; i < elements.size(); ++i) {
@@ -595,6 +720,8 @@ void JsObject::trace(const std::function<void(GcCell*)>& mark) {
   if (mPrototype) mark(mPrototype);
   if (closureEnv) mark(closureEnv);
   if (homeObject) mark(homeObject);
+  if (proxyTarget) mark(proxyTarget);
+  if (proxyHandler) mark(proxyHandler);
   for (auto& [_, d] : mProps) {
     if (d.value.isObject()) mark(d.value.objVal);
     if (d.getter) mark(d.getter);
