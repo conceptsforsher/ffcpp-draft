@@ -272,7 +272,20 @@ HttpStatus HttpHeaderArray::SetHeaderInternal(const HeaderAtom& header,
                                               std::string_view value,
                                               HeaderVariety variety) {
   // Защита от расщепления заголовков (CRLF-инъекций) на уровне хранилища.
-  if (!IsValidHeaderValue(value)) {
+  // Для Set-Cookie / WWW-Authenticate / Proxy-Authenticate внутренний '\n'
+  // используется MergeHeader как разделитель нескольких заголовков (как в Gecko);
+  // внешние SetHeader/SetHeaderFromNet предварительно проверяют каждое значение
+  // через IsValidHeaderValue.
+  const bool multiLineAllowed =
+      (header == headers::Set_Cookie || header == headers::WWW_Authenticate ||
+       header == headers::Proxy_Authenticate);
+  if (multiLineAllowed) {
+    for (unsigned char c : value) {
+      if (c == '\r' || c == '\0') {
+        return HttpStatus::IllegalValue;
+      }
+    }
+  } else if (!IsValidHeaderValue(value)) {
     return HttpStatus::IllegalValue;
   }
   if (!headerName.empty() && !EqualsIgnoreCase(headerName, header.val())) {

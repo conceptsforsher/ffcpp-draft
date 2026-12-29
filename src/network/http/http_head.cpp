@@ -411,7 +411,7 @@ void HttpRequestHead::ParseHeaderSet(std::string_view buffer) {
 void HttpRequestHead::Flatten(std::string& buf, bool pruneProxyHeaders) const {
   buf.append(mMethod);
   buf.push_back(' ');
-  buf.append(mRequestURI);
+  buf.append(!mPath.empty() ? mPath : mRequestURI);
   buf.append(" HTTP/");
   switch (mVersion) {
     case HttpVersion::V1_1:

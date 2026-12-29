@@ -834,13 +834,13 @@ HttpStatus Http2Session::HandleHeadersFrame(const FrameHeader& hdr,
     return HttpStatus::Ok;
   }
 
-  // Обновление ID последнего потока сервера при приёме нового потока.
+  // Обновление ID последнего клиентского потока на сервере при приёме нового потока.
   if (mRole == Role::Server) {
-    if (hdr.streamId >= mNextStreamId) {
+    if (hdr.streamId > mLastPeerStreamId) {
       if ((hdr.streamId & 1U) == 0) {
         return FailSession(ErrorCode::PROTOCOL_ERROR);
       }
-      mNextStreamId = hdr.streamId + 2;
+      mLastPeerStreamId = hdr.streamId;
       auto stream = std::make_unique<Http2Stream>(
           hdr.streamId, mPeerInitialWindow, mLocalInitialWindow,
           Http2Stream::State::Idle);

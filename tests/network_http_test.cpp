@@ -438,9 +438,9 @@ void TestHpack() {
   auto eosBytes = HexBytes("ffffffff");
   EXPECT(!HuffmanDecode(eosBytes.data(), eosBytes.size(), dummy));
 
-  // C.2.1 Literal Header Field with Incremental Indexing.
+  // C.6.1 First response with Huffman coding (table size 256).
   {
-    HpackDecoder dec;
+    HpackDecoder dec(256);
     HpackDecoder::DecodeResult res;
     auto bytes = HexBytes("488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3");
     EXPECT(dec.DecodeHeaderBlock(bytes.data(), bytes.size(), res));
@@ -451,16 +451,16 @@ void TestHpack() {
     EXPECT_EQ(res.headers[1].name, "cache-control");
     EXPECT_EQ(res.headers[1].value, "private");
     EXPECT_EQ(res.headers[2].name, "date");
-    EXPECT_EQ(res.headers[2].value, "Mon, 21 Oct 2015 20:13:21 GMT");
+    EXPECT_EQ(res.headers[2].value, "Mon, 21 Oct 2013 20:13:21 GMT");
     EXPECT_EQ(res.headers[3].name, "location");
     EXPECT_EQ(res.headers[3].value, "https://www.example.com");
     EXPECT_EQ(dec.Table().Count(), size_t(4));
-    EXPECT_EQ(dec.Table().CurrentSize(), uint32_t(215));
+    EXPECT_EQ(dec.Table().CurrentSize(), uint32_t(222));
   }
 
-  // C.2.2 Second response on same decoder (indexed references c1 c0 bf).
+  // C.6.2 Second response on same decoder (indexed references c1 c0 bf).
   {
-    HpackDecoder dec;
+    HpackDecoder dec(256);
     HpackDecoder::DecodeResult r1;
     auto b1 = HexBytes(
         "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3");
@@ -475,16 +475,16 @@ void TestHpack() {
     EXPECT_EQ(r2.headers[1].name, "cache-control");
     EXPECT_EQ(r2.headers[1].value, "private");
     EXPECT_EQ(r2.headers[2].name, "date");
-    EXPECT_EQ(r2.headers[2].value, "Mon, 21 Oct 2015 20:13:21 GMT");
+    EXPECT_EQ(r2.headers[2].value, "Mon, 21 Oct 2013 20:13:21 GMT");
     EXPECT_EQ(r2.headers[3].name, "location");
     EXPECT_EQ(r2.headers[3].value, "https://www.example.com");
     EXPECT_EQ(dec.Table().Count(), size_t(4));
     EXPECT_EQ(dec.Table().CurrentSize(), uint32_t(222));
   }
 
-  // C.2.3 Third response on same decoder (:status: 200, gzip, set-cookie).
+  // C.6.3 Third response on same decoder (:status: 200, gzip, set-cookie).
   {
-    HpackDecoder dec;
+    HpackDecoder dec(256);
     HpackDecoder::DecodeResult r;
     auto b1 = HexBytes(
         "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3");
@@ -599,10 +599,10 @@ void TestHpack() {
     HpackDecoder dec(256);
     HpackDecoder::DecodeResult r;
     auto b1 = HexBytes(
-        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e084a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3");
+        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3");
     EXPECT(dec.DecodeHeaderBlock(b1.data(), b1.size(), r));
     EXPECT_EQ(r.headers.size(), size_t(4));
-    EXPECT_EQ(r.headers[2].value, "Mon, 21 Oct 2015 20:13:21 GMT");
+    EXPECT_EQ(r.headers[2].value, "Mon, 21 Oct 2013 20:13:21 GMT");
     EXPECT_EQ(dec.Table().CurrentSize(), uint32_t(222));
 
     auto b2 = HexBytes("4883640effc1c0bf");
@@ -611,7 +611,7 @@ void TestHpack() {
     EXPECT_EQ(dec.Table().CurrentSize(), uint32_t(222));
 
     auto b3 = HexBytes(
-        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b315dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007");
+        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007");
     EXPECT(dec.DecodeHeaderBlock(b3.data(), b3.size(), r));
     EXPECT_EQ(r.headers.size(), size_t(6));
     EXPECT_EQ(r.headers[5].value,
@@ -699,7 +699,7 @@ void TestHttp2() {
   EXPECT(Succeeded(server.Feed(clientOut, serverOutbound)));
   // Сервер должен был отослать SETTINGS ACK на клиентский SETTINGS.
   EXPECT(serverOutbound.size() >= 9);
-  EXPECT(server.PeerSettingsAcked());
+  EXPECT(server.ReceivedPeerSettings());
 
   // Клиент принимает серверные SETTINGS и отвечает ACK.
   EXPECT(Succeeded(client.Feed(serverOut, clientOutbound)));
@@ -708,6 +708,7 @@ void TestHttp2() {
 
   // Сервер принимает ACK клиента.
   EXPECT(Succeeded(server.Feed(clientOutbound, serverOutbound)));
+  EXPECT(server.PeerSettingsAcked());
 
   // Клиент открывает поток 1 с большим заголовком -> HEADERS + CONTINUATION.
   HttpRequestHead req;
