@@ -3,6 +3,10 @@ add_library(network STATIC
     url/url_helper.cpp
     url/url_params.cpp
     url/url_parser.cpp
+    url/escape.cpp
+    url/idna.cpp
+    url/standard_url.cpp
+    mime/mime_sniffer.cpp
     http/http_header_array.cpp
     http/http_head.cpp
     http/chunked_decoder.cpp

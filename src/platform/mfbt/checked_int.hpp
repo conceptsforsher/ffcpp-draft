@@ -184,7 +184,7 @@ class CheckedInt {
   template <typename U>
   constexpr CheckedInt<U> toChecked() const noexcept {
     CheckedInt<U> result(static_cast<U>(mValue));
-    if constexpr (!detail::FitsIn<U, T>(mValue)) {
+    if (!detail::FitsIn<U, T>(mValue)) {
       result.mIsValid = false;
     }
     result.mIsValid = result.mIsValid && mIsValid;
@@ -379,5 +379,28 @@ constexpr CheckedInt<T> operator%(const CheckedInt<T>& aLhs,
   return CheckedInt<T>(static_cast<T>(aLhs.mValue % aRhs.mValue),
                        aLhs.mIsValid && aRhs.mIsValid);
 }
+
+// Смешанные арифметические операторы (CheckedInt<T> op U и U op CheckedInt<T>),
+// соответствующие mfbt/CheckedInt.h в Mozilla Firefox.
+#define FFCPP_CHECKEDINT_MIXED_OP(OP)                                          \
+  template <typename T, typename U,                                            \
+            std::enable_if_t<std::is_integral_v<U> || std::is_enum_v<U>, int> = 0> \
+  constexpr CheckedInt<T> operator OP(const CheckedInt<T>& aLhs,               \
+                                      U aRhs) noexcept {                       \
+    return aLhs OP CheckedInt<T>(aRhs);                                        \
+  }                                                                            \
+  template <typename U, typename T,                                            \
+            std::enable_if_t<std::is_integral_v<U> || std::is_enum_v<U>, int> = 0> \
+  constexpr CheckedInt<T> operator OP(U aLhs,                                  \
+                                      const CheckedInt<T>& aRhs) noexcept {    \
+    return CheckedInt<T>(aLhs) OP aRhs;                                        \
+  }
+
+FFCPP_CHECKEDINT_MIXED_OP(+)
+FFCPP_CHECKEDINT_MIXED_OP(-)
+FFCPP_CHECKEDINT_MIXED_OP(*)
+FFCPP_CHECKEDINT_MIXED_OP(/)
+FFCPP_CHECKEDINT_MIXED_OP(%)
+#undef FFCPP_CHECKEDINT_MIXED_OP
 
 }  // namespace platform

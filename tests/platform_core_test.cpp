@@ -562,7 +562,7 @@ void TestEventLoopAndThreadPool() {
       futures.push_back(pool.Submit([](int x) { return x * x; }, i));
     }
     int sum = 0;
-    for (const auto& f : futures) {
+    for (auto& f : futures) {
       sum += f.get();
     }
     // Сумма квадратов 1..16 = 16*17*33/6 = 1496.
@@ -647,10 +647,10 @@ void TestLocale() {
   }
 
   // Согласование с дефолтом при отсутствии совпадений.
-  auto with_default = NegotiateLanguages({"ja"}, {"en-US", "de-DE"}, Locale::Parse("en-US"));
+  auto with_default = NegotiateLanguages({"ja"}, {"en-US", "de-DE"}, "en-US");
   CHECK(with_default.size() == 1u);
   if (!with_default.empty()) {
-    CHECK(with_default[0].ToCanonicalString() == "en-US");
+    CHECK(with_default[0] == "en-US");
   }
 
   // Разбор Accept-Language с q-весами и q=0.
