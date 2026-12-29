@@ -522,8 +522,9 @@ void ExtensionManager::InstallExtensionJsApi(chrome::BrowserTab& tab,
           return js::Value::Object(prom);
         }
         if (!a.empty() && a[0].isObject() && a[0].objVal) {
-          for (const auto& [k, prop] : a[0].objVal->properties) {
-            storageLocalSet(extId, k, js::JsonStringify(r, prop.value, 0));
+          for (const auto& k : a[0].objVal->ownEnumerableKeys()) {
+            js::Value val = a[0].objVal->get(k, &r, a[0].objVal);
+            storageLocalSet(extId, k, js::JsonStringify(r, val, 0));
           }
         }
         r.resolvePromise(prom, js::Value::Undefined());
