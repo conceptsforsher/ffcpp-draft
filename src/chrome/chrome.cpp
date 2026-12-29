@@ -1066,9 +1066,8 @@ bool BrowserEngine::isTrackingProtectionEnabled() const noexcept {
 }
 
 bool BrowserEngine::isDfpiEnabled() const noexcept {
-  int32_t behavior = 5;  // По умолчанию в Firefox 130 включён Total Cookie Protection (dFPI)
-  if (mLibPref.TryGetInt("network.cookie.cookieBehavior", behavior)) {
-    return behavior == 5;
+  if (mLibPref.HasUserValue("network.cookie.cookieBehavior")) {
+    return mLibPref.GetInt("network.cookie.cookieBehavior", 5) == 5;
   }
   auto it = mPrefs.find("network.cookie.cookieBehavior");
   if (it != mPrefs.end()) return it->second == "5";

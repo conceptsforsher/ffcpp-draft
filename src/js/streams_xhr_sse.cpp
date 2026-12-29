@@ -28,6 +28,7 @@
 #endif
 
 #include "js/dom_bridge.hpp"
+#include "network/url/standard_url.hpp"
 
 namespace js {
 
@@ -785,51 +786,59 @@ void DomBridge::InstallStreamsXhrAndSseApis() {
         xhr->defineData("send", Value::Object(rt.newNativeFunction(
             "send", [this, st, xhr, emitEvent](Runtime& r, Value, const std::vector<Value>& a) {
               std::string body = (!a.empty() && !a[0].isNullish()) ? a[0].toString() : "";
-              auto exec = [this, &r, st, emitEvent, body]() {
-                if (st->aborted) return;
-                FetchRequest req;
-                req.url = st->url;
-                req.method = st->method;
-                req.headers = st->reqHeaders;
-                req.body = body;
-                FetchResponse resp;
-                if (auto sw = TryServiceWorkerFetch(req)) {
-                  resp = std::move(*sw);
-                } else if (mFetchHandler) {
-                  resp = mFetchHandler(req);
-                } else {
-                  resp.error = "No network handler";
+              if (st->aborted) return Value::Undefined();
+              PinAsyncObject(r, xhr);
+              struct UnpinGuard {
+                Runtime& rt;
+                JsObject* obj;
+                ~UnpinGuard() { UnpinAsyncObject(rt, obj); }
+              } unpin{r, xhr};
+
+              FetchRequest req;
+              req.url = st->url;
+              req.method = st->method;
+              req.headers = st->reqHeaders;
+              req.body = body;
+              FetchResponse resp;
+              if (auto sw = TryServiceWorkerFetch(req)) {
+                resp = std::move(*sw);
+              } else if (mFetchHandler) {
+                resp = mFetchHandler(req);
+              } else if (req.url.rfind("data:", 0) == 0) {
+                network::url::DataUrlResult parsed;
+                resp.ok = network::url::ParseDataUrl(req.url, parsed);
+                resp.status = resp.ok ? 200 : 400;
+                resp.statusText = resp.ok ? "OK" : "Bad Request";
+                if (resp.ok) {
+                  resp.body.assign(reinterpret_cast<const char*>(parsed.payload.data()),
+                                   parsed.payload.size());
+                  if (!parsed.mediaType.empty()) {
+                    resp.headers.emplace_back("content-type", parsed.mediaType);
+                  }
                 }
-                if (!resp.error.empty() && resp.status == 0) {
-                  st->readyState = 4;
-                  st->status = 0;
-                  emitEvent(r, "readystatechange");
-                  emitEvent(r, "error");
-                  return;
-                }
-                st->status = resp.status;
-                st->statusText = resp.statusText;
-                st->responseUrl = resp.url;
-                st->respHeaders = std::move(resp.headers);
-                st->readyState = 2;
-                emitEvent(r, "readystatechange");
-                st->responseText = std::move(resp.body);
-                st->readyState = 3;
-                emitEvent(r, "readystatechange");
-                st->readyState = 4;
-                emitEvent(r, "readystatechange");
-                emitEvent(r, "load");
-                emitEvent(r, "loadend");
-              };
-              if (st->async) {
-                PinAsyncObject(r, xhr);
-                r.enqueueMicrotask([&r, xhr, exec = std::move(exec)]() {
-                  exec();
-                  UnpinAsyncObject(r, xhr);
-                });
               } else {
-                exec();
+                resp.error = "No network handler";
               }
+              if (!resp.error.empty() && resp.status == 0) {
+                st->readyState = 4;
+                st->status = 0;
+                emitEvent(r, "readystatechange");
+                emitEvent(r, "error");
+                return Value::Undefined();
+              }
+              st->status = resp.status;
+              st->statusText = resp.statusText;
+              st->responseUrl = resp.url;
+              st->respHeaders = std::move(resp.headers);
+              st->readyState = 2;
+              emitEvent(r, "readystatechange");
+              st->responseText = std::move(resp.body);
+              st->readyState = 3;
+              emitEvent(r, "readystatechange");
+              st->readyState = 4;
+              emitEvent(r, "readystatechange");
+              emitEvent(r, "load");
+              emitEvent(r, "loadend");
               return Value::Undefined();
             })));
         return Value::Object(xhr);
