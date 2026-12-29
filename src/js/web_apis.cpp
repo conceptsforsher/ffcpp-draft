@@ -25,6 +25,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "platform/encoding/encoding_rs.hpp"
 #include "security/origin.hpp"
 #include "security/webcrypto.hpp"
 
@@ -670,41 +671,33 @@ void DomBridge::InstallWebPlatformApis() {
 
   defGlobal("TextDecoder", Value::Object(mRt.newNativeFunction(
       "TextDecoder", [](Runtime& rt, Value, const std::vector<Value>& a) {
-        std::string label = a.empty() ? "utf-8" : ToLowerAscii(a[0].toString());
+        std::string label = a.empty() ? "utf-8" : a[0].toString();
+        const auto* enc = platform::encoding::Encoding::forLabel(label);
+        if (!enc) {
+          rt.throwError("RangeError", "Unsupported TextDecoder encoding: " + label);
+        }
         auto* dec = rt.newObject();
-        dec->defineData("encoding", Value::String(label));
+        dec->defineData("encoding", Value::String(std::string(enc->name())));
         dec->defineData("decode", Value::Object(rt.newNativeFunction(
-            "decode", [label](Runtime&, Value, const std::vector<Value>& args) {
+            "decode", [enc](Runtime&, Value, const std::vector<Value>& args) {
               if (args.empty() || !args[0].isObject() || !args[0].objVal) {
                 return Value::String("");
               }
               JsObject* src = args[0].objVal;
+              std::string raw;
               if (src->kind() == ObjectKind::TypedArray) {
-                if (label == "latin1" || label == "iso-8859-1" || label == "windows-1252") {
-                  std::string out;
-                  for (uint8_t b : src->rawBytes) {
-                    if (b < 0x80) {
-                      out.push_back(static_cast<char>(b));
-                    } else {
-                      out.push_back(static_cast<char>(0xC0 | (b >> 6)));
-                      out.push_back(static_cast<char>(0x80 | (b & 0x3F)));
-                    }
-                  }
-                  return Value::String(out);
-                }
-                return Value::String(std::string(
-                    reinterpret_cast<const char*>(src->rawBytes.data()),
-                    src->rawBytes.size()));
-              }
-              if (src->kind() == ObjectKind::Array) {
-                std::string out;
-                out.reserve(src->elements.size());
+                raw.assign(reinterpret_cast<const char*>(src->rawBytes.data()),
+                           src->rawBytes.size());
+              } else if (src->kind() == ObjectKind::Array) {
+                raw.reserve(src->elements.size());
                 for (const auto& el : src->elements) {
-                  out.push_back(static_cast<char>(static_cast<uint8_t>(el.toNumber())));
+                  raw.push_back(static_cast<char>(static_cast<uint8_t>(el.toNumber())));
                 }
-                return Value::String(out);
+              } else {
+                return Value::String("");
               }
-              return Value::String("");
+              auto decoded = enc->decode(raw);
+              return Value::String(std::move(decoded.utf8));
             })));
         return Value::Object(dec);
       })));

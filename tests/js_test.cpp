@@ -360,6 +360,8 @@ void TestWebPlatformApis() {
     const bytes = enc.encode("Firefox!");
     const dec = new TextDecoder("utf-8");
     const roundTrip = dec.decode(bytes);
+    const dec1251 = new TextDecoder("windows-1251");
+    const cp1251Str = dec1251.decode([0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
 
     const uuid = crypto.randomUUID();
     const rnd = new Uint8Array(16);
@@ -400,6 +402,7 @@ void TestWebPlatformApis() {
       bVal: u.searchParams.get("b"),
       href: u.href,
       roundTrip,
+      cp1251Str,
       uuidLen: uuid.length,
       nonZero,
       aborted: ac.signal.aborted,
@@ -427,6 +430,7 @@ void TestWebPlatformApis() {
   EXPECT_EQ(getS("allA"), "1,2");
   EXPECT_EQ(getS("bVal"), "hello world");
   EXPECT_EQ(getS("roundTrip"), "Firefox!");
+  EXPECT_EQ(getS("cp1251Str"), "Привет");
   EXPECT_EQ(getN("uuidLen"), 36.0);
   EXPECT_TRUE(getN("nonZero") > 0.0);
   EXPECT_TRUE(getB("aborted"));

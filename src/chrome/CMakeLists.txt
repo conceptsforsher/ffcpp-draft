@@ -15,6 +15,7 @@ target_link_libraries(chrome
         js
         layout
         network
+        platform
         security
         widget
     PRIVATE

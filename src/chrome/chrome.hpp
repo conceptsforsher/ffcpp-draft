@@ -30,6 +30,8 @@
 #include "network/cache/http_cache.hpp"
 #include "network/cookie/cookie_service.hpp"
 #include "network/http/http_client.hpp"
+#include "platform/encoding/encoding_rs.hpp"
+#include "platform/prefs/preferences.hpp"
 #include "security/cors_sri.hpp"
 #include "security/csp.hpp"
 #include "style/stylist.hpp"
@@ -238,6 +240,8 @@ class BrowserEngine {
   network::cache::HttpCacheStorage& httpCache() noexcept { return mHttpCache; }
   const std::vector<NetworkLogEntry>& networkLog() const noexcept { return mNetworkLog; }
   std::unordered_map<std::string, std::string>& preferences() noexcept { return mPrefs; }
+  platform::Preferences& libpref() noexcept { return mLibPref; }
+  const platform::Preferences& libpref() const noexcept { return mLibPref; }
 
  private:
   std::string ResolveRelativeUrl(std::string_view baseUrl, std::string_view rel) const;
@@ -261,6 +265,7 @@ class BrowserEngine {
   network::http::HttpClient mHttpClient;
   std::vector<NetworkLogEntry> mNetworkLog;
   std::unordered_map<std::string, std::string> mPrefs;
+  platform::Preferences mLibPref;
 };
 
 //-----------------------------------------------------------------------------

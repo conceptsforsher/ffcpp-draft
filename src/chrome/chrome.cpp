@@ -771,6 +771,17 @@ std::string BrowserEngine::renderAboutPage(std::string_view aboutUrl) const {
       html << "<div class='pref'>" << dom::EscapeHtmlText(k) << " = "
            << dom::EscapeHtmlText(v) << "</div>";
     }
+    for (const auto& name : mLibPref.GetAllPrefNames()) {
+      if (mPrefs.find(name) != mPrefs.end()) continue;
+      std::string valStr;
+      bool bVal = false;
+      int32_t iVal = 0;
+      if (mLibPref.TryGetBool(name, bVal)) valStr = bVal ? "true" : "false";
+      else if (mLibPref.TryGetInt(name, iVal)) valStr = std::to_string(iVal);
+      else mLibPref.TryGetString(name, valStr);
+      html << "<div class='pref'>" << dom::EscapeHtmlText(name) << " = "
+           << dom::EscapeHtmlText(valStr) << "</div>";
+    }
     html << "</body></html>";
     return html.str();
   }
@@ -948,17 +959,32 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     }
   }
 
+  // Перекодируем HTML-ответ в UTF-8 согласно BOM или заголовку Content-Type charset (encoding_rs)
+  std::string decodedBody = httpResp.body;
+  if (auto bom = platform::encoding::Encoding::forBom(decodedBody);
+      bom && bom->first != platform::encoding::kUtf8) {
+    decodedBody = bom->first->decode(decodedBody).utf8;
+  } else {
+    std::string charset = httpResp.head.Charset();
+    if (!charset.empty()) {
+      if (const auto* enc = platform::encoding::Encoding::forLabel(charset);
+          enc && enc != platform::encoding::kUtf8) {
+        decodedBody = enc->decode(decodedBody).utf8;
+      }
+    }
+  }
+
   // Кэшируем ответ в HttpCacheStorage
   mHttpCache.Store(url, httpResp.statusCode, reqHeaderList, respHeaderList,
-                   httpResp.body, nowSec);
+                   decodedBody, nowSec);
 
   // Загружаем связанные таблицы стилей <link rel="stylesheet"> (с проверкой CSP и SRI)
   security::csp::CspContext preCsp(security::Origin::fromUrl(url), url);
   for (const auto& h : cspHeaders) preCsp.appendPolicyHeader(h, false);
-  auto preDoc = dom::ParseHtmlDocument(httpResp.body, url);
+  auto preDoc = dom::ParseHtmlDocument(decodedBody, url);
   auto extraCss = FetchLinkedStylesheets(*preDoc, url, &preCsp);
 
-  tab->loadHtml(httpResp.body, url, extraCss, jsEnabled, cspHeaders,
+  tab->loadHtml(decodedBody, url, extraCss, jsEnabled, cspHeaders,
                 cspReportOnlyHeaders);
   FetchAndDecodeImages(*tab, url);
   tab->window().history.pushState(url, tab->title(), "");
