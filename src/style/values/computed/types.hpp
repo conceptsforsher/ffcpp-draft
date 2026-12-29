@@ -146,13 +146,22 @@ struct ComputedValues {
   int32_t grid_row_end{0};
   int32_t grid_row_span{0};
 
-  // Списки и CSS Animations Level 1
+  // Списки, CSS Transitions Level 1 и CSS Animations Level 1
   std::string list_style_type{"disc"};
+  std::string transition_property{"all"};
+  float transition_duration_s{0.0f};
+  float transition_delay_s{0.0f};
+  std::string transition_timing_function{"ease"};
   std::string animation_name{"none"};
   float animation_duration_s{0.0f};
   float animation_delay_s{0.0f};
   float animation_iteration_count{1.0f};  // < 0 означает infinite
   std::string animation_timing_function{"ease"};
+
+  // CSS Containment Level 3 (@container) и CSS Masking (clip-path)
+  std::string container_type{"normal"};  // "normal" | "inline-size" | "size"
+  std::string container_name;
+  std::string clip_path;                 // "inset(...)" | "circle(...)"
 
   // Сгенерированный контент псевдоэлементов (::before / ::after) и CSS Counters
   std::string content;

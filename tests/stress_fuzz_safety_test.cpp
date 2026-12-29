@@ -419,6 +419,26 @@ void FuzzNetworkSecurityAndStorage() {
       "<g transform='rotate(abc) matrix(1,2) scale()'><circle cx='0' cy='0' r='-10'/></g>"
       "</svg>",
       "https://svg-fuzz.local/");
+
+  // Фаззинг Wave F: @container, clip-path, radial-gradient, transition, <dialog>/popover, Range, ES Modules
+  chrome::BrowserTab modFuzz(101, 160, 120);
+  modFuzz.loadHtml(
+      "<style>"
+      ".c { container: x / inline-size; width: clamp(10px, 50%, 5px); "
+      "background-image: radial-gradient(bogus); clip-path: inset(9999px) circle(-1px); "
+      "transition: opacity -1s steps(0), width 0s cubic-bezier(a,b,c,d); }"
+      "@container x (min-width: NaNpx) { .c { opacity: 0.5; } }"
+      "</style>"
+      "<script type='importmap'>{ invalid json</script>"
+      "<script type='module'>import { x } from 'nonexistent://bad';</script>"
+      "<div class='c'><dialog id='fd'></dialog><div id='fp' popover='auto'></div></div>",
+      "https://wavef-fuzz.local/");
+  (void)modFuzz.tickTransitions(0.5f);
+  (void)modFuzz.evalJs(
+      "try { document.getElementById('fd').close(); } catch(e) {}"
+      "try { document.body.showPopover(); } catch(e) {}"
+      "try { const r = document.createRange(); r.setStart(null, -5); r.toString(); } catch(e) {}"
+      "try { history.go(9999); history.go(-9999); } catch(e) {}");
   EXPECT_TRUE(true);
 }
 

@@ -1493,28 +1493,6 @@ void DomBridge::InstallWebPlatformApis() {
   navObj->defineData("clipboard", Value::Object(clipObj));
   defGlobal("navigator", Value::Object(navObj));
 
-  // 13. location (живое отражение mWindow.document().url)
-  auto* locObj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
-  locObj->hostTag = "Location";
-  locObj->hostGetter = [this](Runtime&, const std::string& k) -> std::optional<Value> {
-    ParsedJsUrl u = ParseJsUrl(mWindow.document().url);
-    if (k == "href") return Value::String(mWindow.document().url);
-    if (k == "protocol") return Value::String(u.protocol);
-    if (k == "origin") return Value::String(u.origin());
-    if (k == "host") return Value::String(u.host());
-    if (k == "hostname") return Value::String(u.hostname);
-    if (k == "port") return Value::String(u.port);
-    if (k == "pathname") return Value::String(u.pathname);
-    if (k == "search") return Value::String(u.search);
-    if (k == "hash") return Value::String(u.hash);
-    return std::nullopt;
-  };
-  locObj->defineData("toString", Value::Object(mRt.newNativeFunction(
-      "toString", [this](Runtime&, Value, const std::vector<Value>&) {
-        return Value::String(mWindow.document().url);
-      })));
-  defGlobal("location", Value::Object(locObj));
-
   // 14. WebAssembly (validate, compile, Module, Instance, instantiate с JS-импортами и Memory)
   auto extractWasmBytes = [](const Value& v) -> std::vector<uint8_t> {
     if (v.isObject() && v.objVal) {
@@ -3041,9 +3019,10 @@ void DomBridge::InstallWebPlatformApis() {
         return Value::Object(wrapped);
       })));
 
-  // Подключаем WebSocket, BroadcastChannel, Web Workers, CacheStorage, ServiceWorker, Streams, XHR и SSE
+  // Подключаем WebSocket, BroadcastChannel, Web Workers, CacheStorage, ServiceWorker, Streams, XHR, SSE и Modern Platform APIs
   InstallWorkersAndRealtimeApis();
   InstallStreamsXhrAndSseApis();
+  InstallModernPlatformApis();
 }
 
 }  // namespace js

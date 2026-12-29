@@ -450,8 +450,15 @@ class Element : public Node {
 
   // Вычисленные стили Stylo (заполняются при Document::computeStyles)
   style::values::computed::ComputedValues computedStyle;
+  bool hasComputedStyle{false};
+  std::optional<style::values::computed::ComputedValues> previousComputedStyle;
   std::optional<style::values::computed::ComputedValues> beforeStyle;
   std::optional<style::values::computed::ComputedValues> afterStyle;
+
+  // HTML <dialog> и Popover API состояния (Top Layer)
+  bool isModalDialog{false};
+  std::string dialogReturnValue;
+  bool popoverOpen{false};
 
   // Значение формы (<input>/<textarea>), Canvas 2D (<canvas>) и декодированный растр (<img>)
   std::string inputValue;

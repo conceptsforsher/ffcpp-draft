@@ -642,10 +642,16 @@ void BrowserTab::loadHtml(std::string_view html, std::string_view url,
       // Выполняем только те встроенные <script>, которые разрешены CSP (nonce / hash / unsafe-inline)
       for (dom::Element* sc : mWindow.document().getElementsByTagName("script")) {
         if (sc->hasAttribute("src")) continue;
+        std::string scType = ToLowerAscii(sc->getAttribute("type"));
+        if (scType == "importmap" || scType == "application/json") continue;
         std::string code = sc->textContent();
         std::string nonce = sc->getAttribute("nonce");
         if (mCsp.allowsInline(security::ResourceType::Script, code, nonce)) {
-          mJsRuntime->evaluate(code);
+          if (scType == "module") {
+            mDomBridge->EvaluateEsModule(code, url);
+          } else {
+            mJsRuntime->evaluate(code);
+          }
         }
       }
       mJsRuntime->runAllTimers();
@@ -784,6 +790,35 @@ size_t BrowserTab::tickAnimations(float elapsedSeconds) {
                     static_cast<float>(mHeight));
   mCompositor.compositeFrame(mPresShell, webrender::ColorF::white());
   return animated;
+}
+
+size_t BrowserTab::tickTransitions(float elapsedSeconds) {
+  size_t transitioned = 0;
+  auto applyRec = [&](auto& self, dom::Node& node) -> void {
+    if (node.nodeType() == dom::NodeType::Element) {
+      auto& el = static_cast<dom::Element&>(node);
+      if (el.previousComputedStyle.has_value() &&
+          el.computedStyle.transition_duration_s > 0.0f) {
+        style::values::computed::ComputedValues interp;
+        if (style::Stylist::apply_transition(*el.previousComputedStyle,
+                                             el.computedStyle,
+                                             elapsedSeconds, interp)) {
+          el.computedStyle = std::move(interp);
+          ++transitioned;
+        }
+      }
+    }
+    for (const auto& ch : node.childNodes()) {
+      self(self, *ch);
+    }
+  };
+  if (auto* root = mWindow.document().documentElement()) {
+    applyRec(applyRec, *root);
+  }
+  mPresShell.reflow(mWindow.document(), static_cast<float>(mWidth),
+                    static_cast<float>(mHeight));
+  mCompositor.compositeFrame(mPresShell, webrender::ColorF::white());
+  return transitioned;
 }
 
 void BrowserTab::scrollBy(float dx, float dy) {

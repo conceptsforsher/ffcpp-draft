@@ -233,7 +233,8 @@ void Stylist::rebuild_cascade_data() {
 
 values::computed::ComputedValues Stylist::compute_style(
     const gecko::GeckoNode& node,
-    const values::computed::ComputedValues* parent_style) const {
+    const values::computed::ComputedValues* parent_style,
+    const std::vector<stylesheets::ContainerContext>* containers) const {
   values::computed::ComputedValues out =
       parent_style ? values::computed::ComputedValues::inherit_from(*parent_style)
                    : values::computed::ComputedValues{};
@@ -289,6 +290,33 @@ values::computed::ComputedValues Stylist::compute_style(
     if (it != mTagMap.end()) checkBucket(it->second);
   }
   checkBucket(mUniversalRules);
+
+  // Правила @container (CSS Containment Level 3): проверяем по стеку ближайших контейнеров
+  if (containers && !containers->empty()) {
+    uint32_t cqOrder = 0x00080000u;
+    for (const auto& sheet : mSheets) {
+      for (const auto& cr : sheet->container_rules) {
+        // Ищем ближайшего предка-контейнера (подходящего по имени, если имя задано)
+        const stylesheets::ContainerContext* matchedCtx = nullptr;
+        for (size_t i = containers->size(); i-- > 0;) {
+          if (cr.name().empty() || (*containers)[i].name == cr.name()) {
+            matchedCtx = &(*containers)[i];
+            break;
+          }
+        }
+        if (!matchedCtx || !cr.evaluate(*matchedCtx)) continue;
+        for (const auto& rule : cr.rules()) {
+          for (const auto& sel : rule.selectors()) {
+            if (!sel.pseudoElement.empty()) continue;
+            if (selectors::matches_selector(sel, node, &bloom)) {
+              appendBlock(rule.declarations(), static_cast<uint8_t>(sheet->origin),
+                          10000u, sel.specificity, ++cqOrder);
+            }
+          }
+        }
+      }
+    }
+  }
 
   // Inline style="..." (высший приоритет внутри авторского каскада).
   if (!node.inline_style_.empty()) {
@@ -431,24 +459,46 @@ std::optional<values::computed::ComputedValues> Stylist::compute_pseudo_style(
 
 void Stylist::style_tree(gecko::GeckoNode& root) const {
   StyleSharingCache sharing;
+  std::vector<stylesheets::ContainerContext> containerStack;
   auto walk = [&](auto& self, gecko::GeckoNode& node,
-                  const values::computed::ComputedValues* parentStyle) -> void {
+                  const values::computed::ComputedValues* parentStyle,
+                  float availW, float availH) -> void {
     if (node.is_element()) {
-      if (const auto* shared = sharing.lookup(node)) {
-        node.computed_style_ = *shared;
+      if (containerStack.empty()) {
+        if (const auto* shared = sharing.lookup(node)) {
+          node.computed_style_ = *shared;
+        } else {
+          node.computed_style_ = compute_style(node, parentStyle, &containerStack);
+          sharing.insert(node, node.computed_style_);
+        }
       } else {
-        node.computed_style_ = compute_style(node, parentStyle);
-        sharing.insert(node, node.computed_style_);
+        node.computed_style_ = compute_style(node, parentStyle, &containerStack);
       }
     } else if (parentStyle) {
       node.computed_style_ =
           values::computed::ComputedValues::inherit_from(*parentStyle);
     }
+
+    float nextW = availW;
+    float nextH = availH;
+    bool pushedContainer = false;
+    if (node.is_element()) {
+      const auto& cs = node.computed_style_;
+      if (!cs.width.is_auto) nextW = cs.width.resolve(availW);
+      if (!cs.height.is_auto) nextH = cs.height.resolve(availH);
+      if (cs.container_type == "inline-size" || cs.container_type == "size") {
+        containerStack.push_back({cs.container_name, nextW, nextH});
+        pushedContainer = true;
+      }
+    }
     for (auto& ch : node.children_) {
-      self(self, *ch, &node.computed_style_);
+      self(self, *ch, &node.computed_style_, nextW, nextH);
+    }
+    if (pushedContainer) {
+      containerStack.pop_back();
     }
   };
-  walk(walk, root, nullptr);
+  walk(walk, root, nullptr, mMediaCtx.viewport_width, mMediaCtx.viewport_height);
 }
 
 const stylesheets::KeyframesRule* Stylist::find_keyframes(
@@ -563,6 +613,128 @@ bool Stylist::apply_keyframe_animation(
     }
   }
   return true;
+}
+
+bool Stylist::apply_transition(
+    const values::computed::ComputedValues& from_style,
+    const values::computed::ComputedValues& to_style,
+    float elapsed_s,
+    values::computed::ComputedValues& out_style) {
+  if (to_style.transition_duration_s <= 0.0f ||
+      to_style.transition_property == "none") {
+    return false;
+  }
+
+  float activeTime = elapsed_s - to_style.transition_delay_s;
+  float rawProgress = 0.0f;
+  if (activeTime <= 0.0f) {
+    rawProgress = 0.0f;
+  } else if (activeTime >= to_style.transition_duration_s) {
+    rawProgress = 1.0f;
+  } else {
+    rawProgress = activeTime / to_style.transition_duration_s;
+  }
+
+  animation::ComputedEasing easing = animation::ComputedEasing::ease();
+  std::string tf = ToLower(to_style.transition_timing_function);
+  if (tf == "linear") easing = animation::ComputedEasing::linear();
+  else if (tf == "ease-in") easing = animation::ComputedEasing::ease_in();
+  else if (tf == "ease-out") easing = animation::ComputedEasing::ease_out();
+  else if (tf == "ease-in-out") easing = animation::ComputedEasing::ease_in_out();
+  else if (tf.rfind("cubic-bezier(", 0) == 0 && tf.back() == ')') {
+    std::string inner = tf.substr(13, tf.size() - 14);
+    auto parts = cssparser::SplitTopLevel(inner, ',');
+    if (parts.size() >= 4) {
+      easing = animation::ComputedEasing::cubic_bezier(
+          std::strtof(parts[0].c_str(), nullptr),
+          std::strtof(parts[1].c_str(), nullptr),
+          std::strtof(parts[2].c_str(), nullptr),
+          std::strtof(parts[3].c_str(), nullptr));
+    }
+  } else if (tf.rfind("steps(", 0) == 0 && tf.back() == ')') {
+    std::string inner = tf.substr(6, tf.size() - 7);
+    auto parts = cssparser::SplitTopLevel(inner, ',');
+    if (!parts.empty()) {
+      int32_t steps = std::max(1, std::atoi(parts[0].c_str()));
+      bool jumpStart = (parts.size() >= 2 &&
+                        ToLower(parts[1]).find("start") != std::string::npos);
+      easing = animation::ComputedEasing::step_count(steps, jumpStart);
+    }
+  }
+  float t = animation::apply_easing(rawProgress, easing);
+
+  auto allowsProp = [&](std::string_view p) {
+    const std::string& tp = to_style.transition_property;
+    return tp == "all" || tp == p || tp.find(p) != std::string::npos;
+  };
+  auto lerp = [](float a, float b, float k) noexcept { return a + (b - a) * k; };
+  auto lerpColor = [&](const color::RGBAColor& a, const color::RGBAColor& b) {
+    return color::RGBAColor{lerp(a.red, b.red, t), lerp(a.green, b.green, t),
+                            lerp(a.blue, b.blue, t), lerp(a.alpha, b.alpha, t)};
+  };
+
+  out_style = to_style;
+  bool changed = false;
+  if (allowsProp("opacity") && std::fabs(from_style.opacity - to_style.opacity) > 1e-4f) {
+    out_style.opacity = lerp(from_style.opacity, to_style.opacity, t);
+    changed = true;
+  }
+  if (allowsProp("color") &&
+      (std::fabs(from_style.color.red - to_style.color.red) > 1e-4f ||
+       std::fabs(from_style.color.green - to_style.color.green) > 1e-4f ||
+       std::fabs(from_style.color.blue - to_style.color.blue) > 1e-4f ||
+       std::fabs(from_style.color.alpha - to_style.color.alpha) > 1e-4f)) {
+    out_style.color = lerpColor(from_style.color, to_style.color);
+    changed = true;
+  }
+  if (allowsProp("background-color") &&
+      (std::fabs(from_style.background_color.red - to_style.background_color.red) > 1e-4f ||
+       std::fabs(from_style.background_color.green - to_style.background_color.green) > 1e-4f ||
+       std::fabs(from_style.background_color.blue - to_style.background_color.blue) > 1e-4f ||
+       std::fabs(from_style.background_color.alpha - to_style.background_color.alpha) > 1e-4f)) {
+    out_style.background_color = lerpColor(from_style.background_color, to_style.background_color);
+    changed = true;
+  }
+  if (allowsProp("width") && !from_style.width.is_auto && !to_style.width.is_auto &&
+      !from_style.width.is_percentage && !to_style.width.is_percentage) {
+    float fw = from_style.width.resolve(0.0f);
+    float tw = to_style.width.resolve(0.0f);
+    if (std::fabs(fw - tw) > 1e-3f) {
+      out_style.width = values::specified::LengthPercentage::px(lerp(fw, tw, t));
+      changed = true;
+    }
+  }
+  if (allowsProp("height") && !from_style.height.is_auto && !to_style.height.is_auto &&
+      !from_style.height.is_percentage && !to_style.height.is_percentage) {
+    float fh = from_style.height.resolve(0.0f);
+    float th = to_style.height.resolve(0.0f);
+    if (std::fabs(fh - th) > 1e-3f) {
+      out_style.height = values::specified::LengthPercentage::px(lerp(fh, th, t));
+      changed = true;
+    }
+  }
+  if (allowsProp("font-size") && std::fabs(from_style.font_size - to_style.font_size) > 1e-3f) {
+    out_style.font_size = lerp(from_style.font_size, to_style.font_size, t);
+    changed = true;
+  }
+  if (allowsProp("left") && from_style.left && to_style.left &&
+      std::fabs(*from_style.left - *to_style.left) > 1e-3f) {
+    out_style.left = lerp(*from_style.left, *to_style.left, t);
+    changed = true;
+  }
+  if (allowsProp("top") && from_style.top && to_style.top &&
+      std::fabs(*from_style.top - *to_style.top) > 1e-3f) {
+    out_style.top = lerp(*from_style.top, *to_style.top, t);
+    changed = true;
+  }
+  if (allowsProp("transform") && (from_style.has_transform || to_style.has_transform)) {
+    out_style.has_transform = true;
+    for (size_t i = 0; i < 16; ++i) {
+      out_style.transform[i] = lerp(from_style.transform[i], to_style.transform[i], t);
+    }
+    changed = true;
+  }
+  return changed;
 }
 
 }  // namespace style

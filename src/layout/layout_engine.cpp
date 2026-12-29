@@ -197,6 +197,138 @@ bool TryParseLinearGradient(std::string_view bgImage, const Rect& bounds,
   return out.stops.size() >= 2;
 }
 
+// Парсинг radial-gradient(...) из background-image для WebRender.
+bool TryParseRadialGradient(std::string_view bgImage, const Rect& bounds,
+                            webrender::RadialGradientItem& out) {
+  auto pos = bgImage.find("radial-gradient(");
+  if (pos == std::string_view::npos) return false;
+  auto end = bgImage.rfind(')');
+  if (end == std::string_view::npos || end <= pos + 16) return false;
+  std::string_view inner = bgImage.substr(pos + 16, end - (pos + 16));
+
+  std::vector<std::string> parts;
+  int paren = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= inner.size(); ++i) {
+    if (i < inner.size()) {
+      if (inner[i] == '(') ++paren;
+      else if (inner[i] == ')') --paren;
+    }
+    if (i == inner.size() || (inner[i] == ',' && paren == 0)) {
+      std::string p(inner.substr(start, i - start));
+      size_t l = 0;
+      while (l < p.size() && std::isspace(static_cast<unsigned char>(p[l]))) ++l;
+      size_t r = p.size();
+      while (r > l && std::isspace(static_cast<unsigned char>(p[r - 1]))) --r;
+      if (r > l) parts.push_back(p.substr(l, r - l));
+      start = i + 1;
+    }
+  }
+  if (parts.size() < 2) return false;
+
+  out.bounds = bounds.toWr();
+  out.center = {bounds.width * 0.5f, bounds.height * 0.5f};
+  out.radiusXY = {bounds.width * 0.5f, bounds.height * 0.5f};
+
+  size_t colorStart = 0;
+  std::string first = parts[0];
+  if (first.find("circle") != std::string::npos ||
+      first.find("ellipse") != std::string::npos ||
+      first.find("at ") != std::string::npos) {
+    if (first.find("circle") != std::string::npos) {
+      float r = std::max(bounds.width, bounds.height) * 0.5f;
+      out.radiusXY = {r, r};
+    }
+    colorStart = 1;
+  }
+
+  size_t count = parts.size() - colorStart;
+  if (count < 2) return false;
+  out.stops.clear();
+  for (size_t i = 0; i < count; ++i) {
+    auto col = style::color::parse_css_color(parts[colorStart + i]);
+    if (!col) continue;
+    float offset = static_cast<float>(i) / static_cast<float>(count - 1);
+    out.stops.push_back({offset, ToWrColor(*col)});
+  }
+  return out.stops.size() >= 2;
+}
+
+// Парсинг CSS clip-path: inset(t [r [b [l]]] [round rad]) | circle(r [at cx cy]).
+bool TryParseClipPath(std::string_view clipStr, const Rect& bb,
+                      webrender::LayoutRect& outRect,
+                      webrender::BorderRadius& outRad) {
+  if (clipStr.empty() || clipStr == "none") return false;
+  auto lp = clipStr.find('(');
+  auto rp = clipStr.rfind(')');
+  if (lp == std::string_view::npos || rp == std::string_view::npos || rp <= lp) {
+    return false;
+  }
+  std::string fn(clipStr.substr(0, lp));
+  std::string inner(clipStr.substr(lp + 1, rp - lp - 1));
+  auto resolveLen = [](const std::string& tok, float basis) -> float {
+    float v = std::strtof(tok.c_str(), nullptr);
+    if (tok.find('%') != std::string::npos) return basis * (v * 0.01f);
+    return v;
+  };
+  auto splitWs = [](std::string_view s) {
+    std::vector<std::string> res;
+    size_t i = 0;
+    while (i < s.size()) {
+      while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+      size_t st = i;
+      while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+      if (i > st) res.emplace_back(s.substr(st, i - st));
+    }
+    return res;
+  };
+
+  if (fn == "inset") {
+    auto toks = splitWs(inner);
+    if (toks.empty()) return false;
+    std::vector<std::string> sides;
+    float roundPx = 0.0f;
+    for (size_t i = 0; i < toks.size(); ++i) {
+      if (toks[i] == "round" && i + 1 < toks.size()) {
+        roundPx = resolveLen(toks[i + 1], std::min(bb.width, bb.height));
+        break;
+      }
+      sides.push_back(toks[i]);
+    }
+    if (sides.empty()) return false;
+    float t = resolveLen(sides[0], bb.height);
+    float r = (sides.size() >= 2) ? resolveLen(sides[1], bb.width) : t;
+    float b = (sides.size() >= 3) ? resolveLen(sides[2], bb.height) : t;
+    float l = (sides.size() >= 4) ? resolveLen(sides[3], bb.width) : r;
+    outRect = {bb.x + l, bb.y + t, std::max(0.0f, bb.width - l - r),
+               std::max(0.0f, bb.height - t - b)};
+    outRad = webrender::BorderRadius::uniform(roundPx);
+    return true;
+  }
+
+  if (fn == "circle") {
+    auto toks = splitWs(inner);
+    float radius = std::min(bb.width, bb.height) * 0.5f;
+    float cx = bb.width * 0.5f;
+    float cy = bb.height * 0.5f;
+    if (!toks.empty() && toks[0] != "at") {
+      radius = resolveLen(toks[0], std::min(bb.width, bb.height));
+    }
+    for (size_t i = 0; i < toks.size(); ++i) {
+      if (toks[i] == "at") {
+        if (i + 1 < toks.size()) cx = resolveLen(toks[i + 1], bb.width);
+        if (i + 2 < toks.size()) cy = resolveLen(toks[i + 2], bb.height);
+        break;
+      }
+    }
+    radius = std::max(0.0f, radius);
+    outRect = {bb.x + cx - radius, bb.y + cy - radius, radius * 2.0f, radius * 2.0f};
+    outRad = webrender::BorderRadius::uniform(radius);
+    return true;
+  }
+  return false;
+}
+
 webrender::MixBlendMode ParseCssBlendMode(std::string_view bm) noexcept {
   if (bm == "multiply") return webrender::MixBlendMode::Multiply;
   if (bm == "screen") return webrender::MixBlendMode::Screen;
@@ -1596,6 +1728,14 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
   webrender::BorderRadius rad{s.border_radius[0], s.border_radius[1],
                               s.border_radius[2], s.border_radius[3]};
 
+  // 0. CSS clip-path (inset() / circle())
+  webrender::LayoutRect clipPathRect{};
+  webrender::BorderRadius clipPathRad{};
+  bool hasClipPath = TryParseClipPath(s.clip_path, bb, clipPathRect, clipPathRad);
+  if (hasClipPath) {
+    dl.pushClip(clipPathRect, clipPathRad);
+  }
+
   // 1. Внешние тени (box-shadow)
   for (const auto& sh : s.box_shadows) {
     if (!sh.inset) {
@@ -1621,9 +1761,13 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
     }
     if (!s.background_image.empty()) {
       webrender::LinearGradientItem lg;
+      webrender::RadialGradientItem rg;
       if (TryParseLinearGradient(s.background_image, bb, lg)) {
         lg.radius = rad;
         dl.pushLinearGradient(lg);
+      } else if (TryParseRadialGradient(s.background_image, bb, rg)) {
+        rg.borderRadius = rad;
+        dl.pushRadialGradient(rg);
       }
     }
   }
@@ -1782,6 +1926,7 @@ void PresShell::PaintBox(const LayoutBox& box, webrender::DisplayListBuilder& dl
   }
 
   if (clipOverflow) dl.popClip();
+  if (hasClipPath) dl.popClip();
   if (needsStacking) dl.popStackingContext();
 }
 

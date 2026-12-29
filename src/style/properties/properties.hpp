@@ -152,6 +152,10 @@ enum class PropertyId : uint16_t {
   mix_blend_mode,
   text_overflow,
   aspect_ratio,
+  container,
+  container_type,
+  container_name,
+  clip_path,
   COUNT,
 };
 

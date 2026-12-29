@@ -165,6 +165,31 @@ void DomBridge::InstallWindowBindings() {
         return Value::Object(obj);
       })));
 
+  // Событийная система на window (addEventListener / dispatchEvent)
+  defGlobal("addEventListener", Value::Object(mRt.newNativeFunction(
+      "addEventListener", [this](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() < 2 || !a[1].isCallable()) return Value::Undefined();
+        std::string type = a[0].toString();
+        JsObject* cb = a[1].objVal;
+        dom::EventListenerOptions opts;
+        if (a.size() > 2 && a[2].isBool()) opts.capture = a[2].boolVal;
+        mWindow.addEventListener(type, [this, cb](dom::Event& ev) {
+          JsObject* jsEv = wrapEvent(ev);
+          mRt.call(Value::Object(cb), Value::Object(mRt.globalObject()),
+                   {Value::Object(jsEv)});
+        }, opts);
+        return Value::Undefined();
+      })));
+  defGlobal("dispatchEvent", Value::Object(mRt.newNativeFunction(
+      "dispatchEvent", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty() || !a[0].isObject() || !a[0].objVal) return Value::Bool(false);
+        std::string type = a[0].objVal->get("type", &rt, a[0].objVal).toString();
+        bool bubbles = a[0].objVal->get("bubbles", &rt, a[0].objVal).toBoolean();
+        bool cancelable = a[0].objVal->get("cancelable", &rt, a[0].objVal).toBoolean();
+        dom::Event ev(type, bubbles, cancelable);
+        return Value::Bool(mWindow.dispatchEvent(ev));
+      })));
+
   InstallWebPlatformApis();
 }
 
@@ -305,26 +330,76 @@ JsObject* DomBridge::BuildStorageObject(dom::Storage& storage) {
 JsObject* DomBridge::BuildHistoryObject(dom::History& history) {
   auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
   obj->hostTag = "History";
-  obj->hostGetter = [&history](Runtime&, const std::string& key) -> std::optional<Value> {
+  obj->hostGetter = [&history](Runtime& rt, const std::string& key) -> std::optional<Value> {
     if (key == "length") return Value::Number(static_cast<double>(history.length()));
+    if (key == "state") {
+      std::string st = history.currentState();
+      if (st.empty()) return Value::Null();
+      try {
+        return JsonParse(rt, st);
+      } catch (const JsException&) {
+        return Value::Null();
+      }
+    }
     return std::nullopt;
   };
+  auto resolveHistoryUrl = [this](const std::string& rawUrl) -> std::string {
+    if (rawUrl.empty()) return mWindow.document().url;
+    auto base = network::url::StandardUrl::Parse(mWindow.document().url, nullptr);
+    if (base.IsValid()) {
+      std::string resolved = base.Resolve(rawUrl);
+      if (!resolved.empty()) return resolved;
+    }
+    return rawUrl;
+  };
+  auto dispatchPopState = [this, &history]() {
+    std::string curUrl = history.currentUrl();
+    if (!curUrl.empty()) {
+      mWindow.document().url = curUrl;
+    }
+    dom::Event popEv("popstate", false, false);
+    popEv.detail = history.currentState();
+    mWindow.dispatchEvent(popEv);
+    Value onPop = mRt.globalObject()->get("onpopstate", &mRt, mRt.globalObject());
+    if (onPop.isCallable()) {
+      JsObject* jsEv = wrapEvent(popEv);
+      mRt.call(onPop, Value::Object(mRt.globalObject()), {Value::Object(jsEv)});
+    }
+  };
   obj->defineData("pushState", Value::Object(mRt.newNativeFunction(
-      "pushState", [&history](Runtime& rt, Value, const std::vector<Value>& a) {
-        std::string st = a.size() > 0 ? JsonStringify(rt, a[0]) : "";
+      "pushState", [this, &history, resolveHistoryUrl](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string st = a.size() > 0 ? JsonStringify(rt, a[0]) : "null";
         std::string title = a.size() > 1 ? a[1].toString() : "";
-        std::string url = a.size() > 2 ? a[2].toString() : "";
-        history.pushState(std::move(url), std::move(title), std::move(st));
+        std::string url = a.size() > 2 && !a[2].isNullish() ? resolveHistoryUrl(a[2].toString())
+                                                            : mWindow.document().url;
+        history.pushState(url, std::move(title), std::move(st));
+        mWindow.document().url = url;
+        return Value::Undefined();
+      })));
+  obj->defineData("replaceState", Value::Object(mRt.newNativeFunction(
+      "replaceState", [this, &history, resolveHistoryUrl](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string st = a.size() > 0 ? JsonStringify(rt, a[0]) : "null";
+        std::string title = a.size() > 1 ? a[1].toString() : "";
+        std::string url = a.size() > 2 && !a[2].isNullish() ? resolveHistoryUrl(a[2].toString())
+                                                            : mWindow.document().url;
+        history.replaceState(url, std::move(title), std::move(st));
+        mWindow.document().url = url;
         return Value::Undefined();
       })));
   obj->defineData("back", Value::Object(mRt.newNativeFunction(
-      "back", [&history](Runtime&, Value, const std::vector<Value>&) {
-        history.back();
+      "back", [&history, dispatchPopState](Runtime&, Value, const std::vector<Value>&) {
+        if (history.back()) dispatchPopState();
         return Value::Undefined();
       })));
   obj->defineData("forward", Value::Object(mRt.newNativeFunction(
-      "forward", [&history](Runtime&, Value, const std::vector<Value>&) {
-        history.forward();
+      "forward", [&history, dispatchPopState](Runtime&, Value, const std::vector<Value>&) {
+        if (history.forward()) dispatchPopState();
+        return Value::Undefined();
+      })));
+  obj->defineData("go", Value::Object(mRt.newNativeFunction(
+      "go", [&history, dispatchPopState](Runtime&, Value, const std::vector<Value>& a) {
+        int delta = a.empty() ? 0 : a[0].toInt32();
+        if (delta != 0 && history.go(delta)) dispatchPopState();
         return Value::Undefined();
       })));
   return obj;
@@ -615,6 +690,17 @@ JsObject* DomBridge::wrapEvent(dom::Event& ev) {
   obj->defineData("key", Value::String(ev.key));
   obj->defineData("code", Value::String(ev.code));
   obj->defineData("detail", Value::String(ev.detail));
+  if (ev.type() == "popstate") {
+    Value stVal = Value::Null();
+    if (!ev.detail.empty()) {
+      try {
+        stVal = JsonParse(mRt, ev.detail);
+      } catch (const JsException&) {
+        stVal = Value::Null();
+      }
+    }
+    obj->defineData("state", stVal);
+  }
   obj->hostGetter = [this, &ev](Runtime&, const std::string& k) -> std::optional<Value> {
     if (k == "defaultPrevented") return Value::Bool(ev.defaultPrevented());
     if (k == "target") {
@@ -776,6 +862,12 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
     if (key == "outerHTML") return Value::String(el->outerHTML());
     if (key == "value") return Value::String(el->inputValue);
     if (key == "checked") return Value::Bool(el->checked);
+    if (key == "open") return Value::Bool(el->hasAttribute("open"));
+    if (key == "returnValue") return Value::String(el->dialogReturnValue);
+    if (key == "popover") {
+      return el->hasAttribute("popover") ? Value::String(el->getAttribute("popover"))
+                                         : Value::Null();
+    }
     if (key == "style") return Value::Object(styleProxy);
     if (key == "classList") return Value::Object(classListProxy);
     if (key == "dataset") return Value::Object(datasetProxy);
@@ -848,6 +940,21 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
     if (key == "innerHTML") { el->setInnerHTML(v.toString()); return true; }
     if (key == "value") { el->inputValue = v.toString(); return true; }
     if (key == "checked") { el->checked = v.toBoolean(); return true; }
+    if (key == "open") {
+      if (v.toBoolean()) {
+        el->setAttribute("open", "");
+      } else {
+        el->removeAttribute("open");
+        el->isModalDialog = false;
+      }
+      return true;
+    }
+    if (key == "returnValue") { el->dialogReturnValue = v.toString(); return true; }
+    if (key == "popover") {
+      if (v.isNullish()) el->removeAttribute("popover");
+      else el->setAttribute("popover", v.toString());
+      return true;
+    }
     if (isMediaEl) {
       auto ctrl = GetOrCreateMediaController(el);
       if (key == "src") {
@@ -1154,15 +1261,96 @@ JsObject* DomBridge::wrapElement(dom::Element* el) {
     return Value::Object(rect);
   });
 
+  InstallDialogAndPopoverMethods(obj, el);
   mNodeCache[el] = obj;
   return obj;
 }
 
 std::vector<EvalResult> DomBridge::executeDocumentScripts(bool runTimers) {
   std::vector<EvalResult> results;
-  auto scripts = mWindow.document().collectScriptBlocks();
-  for (const auto& code : scripts) {
-    results.push_back(mRt.evaluate(code));
+  auto toLower = [](std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+  };
+  for (dom::Element* sc : mWindow.document().getElementsByTagName("script")) {
+    std::string type = toLower(sc->getAttribute("type"));
+    // Убираем параметры вроде "; charset=utf-8"
+    if (auto semi = type.find(';'); semi != std::string::npos) {
+      type.erase(semi);
+    }
+    while (!type.empty() && std::isspace(static_cast<unsigned char>(type.back()))) {
+      type.pop_back();
+    }
+    while (!type.empty() && std::isspace(static_cast<unsigned char>(type.front()))) {
+      type.erase(type.begin());
+    }
+
+    if (type == "importmap") {
+      try {
+        Value parsed = JsonParse(mRt, sc->textContent());
+        if (parsed.isObject() && parsed.objVal) {
+          Value imps = parsed.objVal->get("imports", &mRt, parsed.objVal);
+          if (imps.isObject() && imps.objVal) {
+            for (const auto& k : imps.objVal->ownEnumerableKeys()) {
+              Value v = imps.objVal->get(k, &mRt, imps.objVal);
+              if (v.isString()) {
+                mImportMap[k] = v.toString();
+              }
+            }
+          }
+        }
+      } catch (const JsException&) {
+        // Некорректный JSON в importmap игнорируется согласно HTML Standard
+      }
+      continue;
+    }
+
+    if (type == "module") {
+      std::string srcAttr = sc->getAttribute("src");
+      std::string modUrl = mWindow.document().url;
+      std::string code;
+      if (!srcAttr.empty()) {
+        auto base = network::url::StandardUrl::Parse(mWindow.document().url, nullptr);
+        modUrl = (base.IsValid() && srcAttr.rfind("data:", 0) != 0 &&
+                  srcAttr.rfind("http://", 0) != 0 && srcAttr.rfind("https://", 0) != 0)
+                     ? base.Resolve(srcAttr)
+                     : srcAttr;
+        if (auto fetched = ResolveScriptSource(modUrl)) {
+          code = std::move(*fetched);
+        }
+      } else {
+        code = sc->textContent();
+      }
+      if (!code.empty()) {
+        results.push_back(EvaluateEsModule(code, modUrl));
+      }
+      continue;
+    }
+
+    // Классический JavaScript: пустой type или стандартный JS MIME-тип
+    bool isClassicJs = type.empty() || type == "text/javascript" ||
+                       type == "application/javascript" ||
+                       type == "application/ecmascript" ||
+                       type == "text/ecmascript" ||
+                       type == "text/jscript";
+    if (!isClassicJs) continue;
+
+    std::string code = sc->textContent();
+    std::string srcAttr = sc->getAttribute("src");
+    if (code.empty() && !srcAttr.empty()) {
+      auto base = network::url::StandardUrl::Parse(mWindow.document().url, nullptr);
+      std::string scriptUrl = (base.IsValid() && srcAttr.rfind("data:", 0) != 0 &&
+                               srcAttr.rfind("http://", 0) != 0 &&
+                               srcAttr.rfind("https://", 0) != 0)
+                                  ? base.Resolve(srcAttr)
+                                  : srcAttr;
+      if (auto fetched = ResolveScriptSource(scriptUrl)) {
+        code = std::move(*fetched);
+      }
+    }
+    if (!code.empty()) {
+      results.push_back(mRt.evaluate(code));
+    }
   }
   if (runTimers) {
     mRt.runAllTimers();

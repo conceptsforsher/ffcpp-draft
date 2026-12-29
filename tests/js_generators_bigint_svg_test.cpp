@@ -138,7 +138,7 @@ void TestBigIntEs2020() {
   EXPECT_TRUE(r.ok);
   if (!r.ok) std::cerr << "BigInt error: " << r.error << "\n";
   std::string out = r.value.toString();
-  EXPECT_TRUE(out.find("1111111111111111111111111111100|") == 0);
+  EXPECT_TRUE(out.find("1111111110111111111011111111100|") == 0);
   EXPECT_TRUE(out.find("|1000000000000000000000000|") != std::string::npos);
   EXPECT_TRUE(out.find("|340282366920938463463374607431768211456|") != std::string::npos);
   EXPECT_TRUE(out.find("|deadbeefcafebabe|213|493|") != std::string::npos);

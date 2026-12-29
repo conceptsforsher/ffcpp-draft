@@ -163,6 +163,10 @@ constexpr PropMeta kPropTable[] = {
     {PropertyId::mix_blend_mode, "mix-blend-mode", "normal", false, false},
     {PropertyId::text_overflow, "text-overflow", "clip", false, false},
     {PropertyId::aspect_ratio, "aspect-ratio", "auto", false, false},
+    {PropertyId::container, "container", "none / normal", false, true},
+    {PropertyId::container_type, "container-type", "normal", false, false},
+    {PropertyId::container_name, "container-name", "none", false, false},
+    {PropertyId::clip_path, "clip-path", "none", false, false},
 };
 
 static_assert(sizeof(kPropTable) / sizeof(kPropTable[0]) ==
@@ -407,6 +411,8 @@ std::vector<std::string> get_shorthand_longhands(std::string_view shorthand) {
     return {"animation-name", "animation-duration",
             "animation-timing-function", "animation-delay",
             "animation-iteration-count"};
+  if (l == "container")
+    return {"container-name", "container-type"};
   return {};
 }
 
@@ -612,6 +618,64 @@ std::vector<std::pair<std::string, std::string>> expand_shorthand(
         fam.append(toks[idx]);
       }
       out.emplace_back("font-family", fam);
+    }
+    return out;
+  }
+
+  if (prop == "transition") {
+    // Поддерживаем список переходов через запятую (например "opacity 1s linear, width 1s ease")
+    auto layers = cssparser::SplitTopLevel(val, ',');
+    std::string combinedProps;
+    std::string dur = "0s";
+    std::string delay = "0s";
+    std::string timing = "ease";
+    bool haveTiming = false;
+    for (const auto& layer : layers) {
+      auto ltoks = SplitTokens(layer);
+      std::string lProp = "all";
+      std::string lDur;
+      std::string lDelay;
+      std::string lTiming;
+      int timeCount = 0;
+      for (const auto& t : ltoks) {
+        std::string lt = ToLower(t);
+        bool isTime = (lt.size() >= 2 && lt.back() == 's' &&
+                       (std::isdigit(static_cast<unsigned char>(lt[0])) || lt[0] == '.' || lt[0] == '-'));
+        if (isTime) {
+          if (timeCount == 0) lDur = lt;
+          else if (timeCount == 1) lDelay = lt;
+          ++timeCount;
+        } else if (lt == "linear" || lt == "ease" || lt == "ease-in" ||
+                   lt == "ease-out" || lt == "ease-in-out" ||
+                   lt.rfind("cubic-bezier(", 0) == 0 || lt.rfind("steps(", 0) == 0) {
+          lTiming = lt;
+        } else if (!lt.empty()) {
+          lProp = lt;
+        }
+      }
+      if (!combinedProps.empty()) combinedProps += ", ";
+      combinedProps += lProp;
+      if (!haveTiming) {
+        if (!lDur.empty()) dur = lDur;
+        if (!lDelay.empty()) delay = lDelay;
+        if (!lTiming.empty()) timing = lTiming;
+        haveTiming = true;
+      }
+    }
+    out.emplace_back("transition-property", combinedProps.empty() ? "all" : combinedProps);
+    out.emplace_back("transition-duration", dur);
+    out.emplace_back("transition-timing-function", timing);
+    out.emplace_back("transition-delay", delay);
+    return out;
+  }
+
+  if (prop == "container") {
+    auto slash = val.find('/');
+    if (slash != std::string::npos) {
+      out.emplace_back("container-name", Trim(val.substr(0, slash)));
+      out.emplace_back("container-type", Trim(val.substr(slash + 1)));
+    } else {
+      out.emplace_back("container-name", val);
     }
     return out;
   }
@@ -1476,6 +1540,41 @@ void apply_property_to_computed(
       float r = std::strtof(lv.c_str(), nullptr);
       out.aspect_ratio = (r > 0.0f) ? r : 0.0f;
     }
+    return;
+  }
+  auto parseCssTimeSec = [](std::string_view s) -> float {
+    std::string t = ToLower(Trim(s));
+    if (t.size() >= 2 && t.substr(t.size() - 2) == "ms") {
+      return std::strtof(t.c_str(), nullptr) * 0.001f;
+    }
+    return std::strtof(t.c_str(), nullptr);
+  };
+  if (name == "transition-property") {
+    out.transition_property = lv.empty() ? "all" : lv;
+    return;
+  }
+  if (name == "transition-duration") {
+    out.transition_duration_s = std::max(0.0f, parseCssTimeSec(lv));
+    return;
+  }
+  if (name == "transition-delay") {
+    out.transition_delay_s = parseCssTimeSec(lv);
+    return;
+  }
+  if (name == "transition-timing-function") {
+    out.transition_timing_function = lv.empty() ? "ease" : lv;
+    return;
+  }
+  if (name == "container-type") {
+    out.container_type = lv.empty() ? "normal" : lv;
+    return;
+  }
+  if (name == "container-name") {
+    out.container_name = (lv == "none") ? "" : lv;
+    return;
+  }
+  if (name == "clip-path") {
+    out.clip_path = (lv == "none") ? "" : lv;
     return;
   }
 }

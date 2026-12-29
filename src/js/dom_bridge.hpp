@@ -83,14 +83,18 @@ class DomBridge {
   JsObject* wrapEvent(dom::Event& ev);
   JsObject* wrapCanvas2D(dom::Canvas2DContext* ctx);
 
-  // Выполнить все <script>-блоки документа и дренировать микротаски + таймеры.
+  // Выполнить все <script>-блоки документа (classic, importmap, module) и дренировать микротаски + таймеры.
   std::vector<EvalResult> executeDocumentScripts(bool runTimers = true);
+  // Выполнить ES-модуль (<script type="module">) с резолвингом import/export и кэшированием графа.
+  EvalResult EvaluateEsModule(std::string_view code, std::string_view moduleUrl = "");
 
  private:
   void InstallWindowBindings();
   void InstallWebPlatformApis();
   void InstallWorkersAndRealtimeApis();
   void InstallStreamsXhrAndSseApis();
+  void InstallModernPlatformApis();
+  void InstallDialogAndPopoverMethods(JsObject* obj, dom::Element* el);
   std::optional<FetchResponse> TryServiceWorkerFetch(const FetchRequest& req);
   std::optional<std::string> ResolveScriptSource(std::string_view url);
   JsObject* BuildDocumentObject();
@@ -122,6 +126,9 @@ class DomBridge {
   std::unordered_map<const dom::Element*, std::shared_ptr<media::MediaPlaybackController>>
       mMediaControllers;
   std::shared_ptr<std::string> mClipboardText;
+  std::unordered_map<std::string, std::string> mImportMap;
+  std::unordered_map<std::string, JsObject*> mModuleCache;
+  JsObject* mSelectionObj{nullptr};
   std::vector<std::function<void()>> mCleanupHooks;
 };
 

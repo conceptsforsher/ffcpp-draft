@@ -11,6 +11,7 @@ add_library(js STATIC
     web_apis.cpp
     web_workers_apis.cpp
     streams_xhr_sse.cpp
+    modern_platform_apis.cpp
 )
 
 target_include_directories(js

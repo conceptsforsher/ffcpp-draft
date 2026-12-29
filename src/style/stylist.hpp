@@ -46,10 +46,11 @@ class Stylist {
     return mMediaCtx;
   }
 
-  // Полный расчёт вычисленных стилей для одного узла (с учётом родителя).
+  // Полный расчёт вычисленных стилей для одного узла (с учётом родителя и @container стека).
   values::computed::ComputedValues compute_style(
       const gecko::GeckoNode& node,
-      const values::computed::ComputedValues* parent_style = nullptr) const;
+      const values::computed::ComputedValues* parent_style = nullptr,
+      const std::vector<stylesheets::ContainerContext>* containers = nullptr) const;
 
   // Вычисление стилей псевдоэлемента ::before или ::after (возвращает nullopt, если content не задан).
   std::optional<values::computed::ComputedValues> compute_pseudo_style(
@@ -68,6 +69,13 @@ class Stylist {
   bool apply_keyframe_animation(
       float elapsed_s, values::computed::ComputedValues& style,
       const values::computed::ComputedValues* parent_style = nullptr) const;
+
+  // CSS Transitions Level 1: интерполяция между предыдущим и целевым стилем.
+  static bool apply_transition(
+      const values::computed::ComputedValues& from_style,
+      const values::computed::ComputedValues& to_style,
+      float elapsed_s,
+      values::computed::ComputedValues& out_style);
 
   const invalidation::InvalidationMap& invalidation_map() const noexcept {
     return mInvalidationMap;

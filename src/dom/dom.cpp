@@ -1241,7 +1241,16 @@ void Document::computeStyles(style::Stylist& stylist, bool loadDocumentStyles) {
 
   for (auto& [domEl, gNode] : map) {
     auto* el = const_cast<Element*>(domEl);
+    if (el->hasComputedStyle) {
+      el->previousComputedStyle = el->computedStyle;
+    }
     el->computedStyle = gNode->computed_style_;
+    // HTML UA-правила видимости для <dialog> без [open] и закрытого [popover]
+    if ((el->localName() == "dialog" && !el->hasAttribute("open")) ||
+        (el->hasAttribute("popover") && !el->popoverOpen)) {
+      el->computedStyle.display = style::values::specified::Display::None;
+    }
+    el->hasComputedStyle = true;
     el->beforeStyle = stylist.compute_pseudo_style(*gNode, "before", el->computedStyle);
     el->afterStyle = stylist.compute_pseudo_style(*gNode, "after", el->computedStyle);
   }

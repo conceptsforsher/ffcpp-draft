@@ -266,6 +266,7 @@ class BrowserTab {
   std::optional<std::string> handleClick(float x, float y);
   bool handleMouseMove(float x, float y);
   size_t tickAnimations(float elapsedSeconds);
+  size_t tickTransitions(float elapsedSeconds);
   void scrollBy(float dx, float dy);
   size_t findInPage(std::string_view needle) const;
   size_t findInPageDetailed(std::string_view needle, const FindOptions& opts = {});

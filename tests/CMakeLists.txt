@@ -127,3 +127,7 @@ add_test(NAME network_e2e_tls_h2_h3_test COMMAND network_e2e_tls_h2_h3_test)
 add_executable(js_generators_bigint_svg_test js_generators_bigint_svg_test.cpp)
 target_link_libraries(js_generators_bigint_svg_test PRIVATE chrome layout js)
 add_test(NAME js_generators_bigint_svg_test COMMAND js_generators_bigint_svg_test)
+
+add_executable(css_modern_dom_platform_test css_modern_dom_platform_test.cpp)
+target_link_libraries(css_modern_dom_platform_test PRIVATE chrome)
+add_test(NAME css_modern_dom_platform_test COMMAND css_modern_dom_platform_test)
