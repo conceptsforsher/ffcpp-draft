@@ -81,7 +81,7 @@ void BlitRgba(Framebuffer& fb, const LayoutRect& dstRect,
 
 // Аффинный 2D-блиттинг offscreen-слоя с матрицей CSS Transform (scale/rotate/skew/matrix).
 void BlitTransformedRgba(Framebuffer& fb, const Framebuffer& src,
-                         const Transform3D& transform, LayoutPoint pivot,
+                         const Transform4F& transform, LayoutPoint pivot,
                          float opacity, const std::vector<ClipRegion>& clips,
                          MixBlendMode mode = MixBlendMode::Normal);
 

@@ -190,14 +190,14 @@ RenderStats Renderer::render(const BuiltDisplayList& displayList,
     std::vector<FilterOp> filters;
     bool isOffscreen{false};
     bool hasAffineTransform{false};
-    Transform3D affineTransform{Transform3D::identity()};
+    Transform4F affineTransform{Transform4F::identity()};
     LayoutPoint transformPivot{0.0f, 0.0f};
   };
 
   std::vector<LayerFrame> layers;
   layers.push_back({&target, nullptr, {}, {0.0f, 0.0f}, 1.0f,
                     MixBlendMode::Normal, {}, false, false,
-                    Transform3D::identity(), {0.0f, 0.0f}});
+                    Transform4F::identity(), {0.0f, 0.0f}});
 
   for (const auto& item : displayList.items) {
     LayerFrame& cur = layers.back();
@@ -232,7 +232,7 @@ RenderStats Renderer::render(const BuiltDisplayList& displayList,
       } else {
         layers.push_back({cur.fb, nullptr, cur.clips, nextOff, 1.0f,
                           MixBlendMode::Normal, {}, false, false,
-                          Transform3D::identity(), {0.0f, 0.0f}});
+                          Transform4F::identity(), {0.0f, 0.0f}});
       }
       continue;
     }

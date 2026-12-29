@@ -655,7 +655,7 @@ void BlitRgba(Framebuffer& fb, const LayoutRect& dstRect,
 }
 
 void BlitTransformedRgba(Framebuffer& fb, const Framebuffer& src,
-                         const Transform3D& transform, LayoutPoint pivot,
+                         const Transform4F& transform, LayoutPoint pivot,
                          float opacity, const std::vector<ClipRegion>& clips,
                          MixBlendMode mode) {
   if (opacity <= 0.0f || src.width() <= 0 || src.height() <= 0) return;
