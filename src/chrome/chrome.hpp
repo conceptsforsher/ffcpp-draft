@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "compositor/compositor.hpp"
+#include "dom/a11y_tree.hpp"
 #include "dom/dom.hpp"
 #include "dom/html_parser.hpp"
 #include "js/dom_bridge.hpp"
@@ -29,6 +30,8 @@
 #include "network/cache/http_cache.hpp"
 #include "network/cookie/cookie_service.hpp"
 #include "network/http/http_client.hpp"
+#include "security/cors_sri.hpp"
+#include "security/csp.hpp"
 #include "style/stylist.hpp"
 #include "widget/widget.hpp"
 
@@ -149,7 +152,9 @@ class BrowserTab {
   void resize(int width, int height);
   void loadHtml(std::string_view html, std::string_view url,
                 const std::vector<std::string>& extraCss = {},
-                bool executeScripts = true);
+                bool executeScripts = true,
+                const std::vector<std::string>& cspHeaders = {},
+                const std::vector<std::string>& cspReportOnlyHeaders = {});
 
   // Пересчёт стилей, раскладки и композитинг кадра в Swapchain.
   compositor::CompositeResult updateAndRender();
@@ -162,11 +167,15 @@ class BrowserTab {
   void scrollBy(float dx, float dy);
   size_t findInPage(std::string_view needle) const;
 
-  // Инспекция (DevTools / --dump-dom / --screenshot).
+  // Инспекция (DevTools / --dump-dom / --screenshot / Accessibility Inspector).
   std::string dumpDom() const;
+  std::string dumpAccessibilityTreeJson() const;
   std::string inspectBoxModel(std::string_view selector) const;
   bool saveScreenshotPng(const std::string& path) const;
   bool saveScreenshotPpm(const std::string& path) const;
+
+  security::csp::CspContext& csp() noexcept { return mCsp; }
+  const security::csp::CspContext& csp() const noexcept { return mCsp; }
 
   dom::Window& window() noexcept { return mWindow; }
   const dom::Window& window() const noexcept { return mWindow; }
@@ -188,6 +197,7 @@ class BrowserTab {
   style::Stylist mStylist;
   layout::PresShell mPresShell;
   compositor::CompositorBridge mCompositor;
+  security::csp::CspContext mCsp;
 };
 
 class BrowserEngine {
@@ -229,8 +239,9 @@ class BrowserEngine {
 
  private:
   std::string ResolveRelativeUrl(std::string_view baseUrl, std::string_view rel) const;
-  std::vector<std::string> FetchLinkedStylesheets(const dom::Document& doc,
-                                                  std::string_view baseUrl);
+  std::vector<std::string> FetchLinkedStylesheets(
+      const dom::Document& doc, std::string_view baseUrl,
+      const security::csp::CspContext* csp = nullptr);
   bool FetchAndDecodeImages(BrowserTab& tab, std::string_view baseUrl);
 
   int mViewportW{1280};

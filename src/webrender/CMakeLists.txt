@@ -4,6 +4,7 @@ add_library(webrender STATIC
     swgl.cpp
     renderer.cpp
     image_decoder.cpp
+    font_engine.cpp
 )
 
 target_include_directories(webrender
@@ -17,3 +18,8 @@ target_link_libraries(webrender
     PRIVATE
         ffcpp_warnings
 )
+
+if(Freetype_FOUND)
+    target_link_libraries(webrender PUBLIC Freetype::Freetype)
+    target_compile_definitions(webrender PUBLIC FFCPP_HAS_FREETYPE=1)
+endif()

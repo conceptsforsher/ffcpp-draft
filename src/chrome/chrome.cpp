@@ -230,21 +230,52 @@ void BrowserTab::resize(int width, int height) {
 
 void BrowserTab::loadHtml(std::string_view html, std::string_view url,
                           const std::vector<std::string>& extraCss,
-                          bool executeScripts) {
+                          bool executeScripts,
+                          const std::vector<std::string>& cspHeaders,
+                          const std::vector<std::string>& cspReportOnlyHeaders) {
   auto doc = dom::ParseHtmlDocument(html, url);
   doc->externalStylesheets = extraCss;
   mWindow.consoleLogs.clear();
   mWindow.setDocument(std::move(doc));
 
+  // Инициализация CSP Level 3 из HTTP-заголовков и <meta http-equiv="Content-Security-Policy">
+  mCsp = security::csp::CspContext(security::Origin::fromUrl(url), std::string(url));
+  for (const auto& hdr : cspHeaders) mCsp.appendPolicyHeader(hdr, false);
+  for (const auto& hdr : cspReportOnlyHeaders) mCsp.appendPolicyHeader(hdr, true);
+  for (dom::Element* meta : mWindow.document().getElementsByTagName("meta")) {
+    if (ToLowerAscii(meta->getAttribute("http-equiv")) == "content-security-policy") {
+      std::string content = meta->getAttribute("content");
+      if (!content.empty()) mCsp.appendPolicyHeader(content, false);
+    }
+  }
+
   mJsRuntime = std::make_unique<js::Runtime>();
   mDomBridge = std::make_unique<js::DomBridge>(*mJsRuntime, mWindow);
   if (executeScripts) {
-    mDomBridge->executeDocumentScripts(true);
+    if (!mCsp.hasPolicies()) {
+      mDomBridge->executeDocumentScripts(true);
+    } else {
+      // Выполняем только те встроенные <script>, которые разрешены CSP (nonce / hash / unsafe-inline)
+      for (dom::Element* sc : mWindow.document().getElementsByTagName("script")) {
+        if (sc->hasAttribute("src")) continue;
+        std::string code = sc->textContent();
+        std::string nonce = sc->getAttribute("nonce");
+        if (mCsp.allowsInline(security::ResourceType::Script, code, nonce)) {
+          mJsRuntime->evaluate(code);
+        }
+      }
+      mJsRuntime->runAllTimers();
+      mJsRuntime->drainMicrotasks();
+    }
   }
-  // Декодируем встроенные изображения <img src="data:..."> (PNG/GIF/BMP/PPM/SVG)
+  // Декодируем встроенные изображения <img src="data:..."> (с проверкой CSP img-src)
   for (dom::Element* img : mWindow.document().getElementsByTagName("img")) {
     std::string src = img->getAttribute("src");
     if (src.rfind("data:", 0) == 0) {
+      if (mCsp.hasPolicies() &&
+          !mCsp.allowsLoad(security::ResourceType::Image, src)) {
+        continue;
+      }
       if (auto decoded = webrender::image::DecodeDataUri(src);
           decoded && decoded->valid()) {
         img->decodedImageWidth = decoded->width;
@@ -354,6 +385,11 @@ size_t BrowserTab::findInPage(std::string_view needle) const {
 
 std::string BrowserTab::dumpDom() const {
   return dom::SerializeHtml(mWindow.document(), true);
+}
+
+std::string BrowserTab::dumpAccessibilityTreeJson() const {
+  auto tree = dom::a11y::BuildAccessibilityTree(mWindow.document());
+  return tree ? tree->toJson() : "{}";
 }
 
 std::string BrowserTab::inspectBoxModel(std::string_view selector) const {
@@ -469,16 +505,37 @@ std::string BrowserEngine::ResolveRelativeUrl(std::string_view baseUrl,
 }
 
 std::vector<std::string> BrowserEngine::FetchLinkedStylesheets(
-    const dom::Document& doc, std::string_view baseUrl) {
+    const dom::Document& doc, std::string_view baseUrl,
+    const security::csp::CspContext* csp) {
   std::vector<std::string> sheets;
   auto* mutableDoc = const_cast<dom::Document*>(&doc);
   std::string firstHost = ExtractHost(baseUrl);
+  security::Origin docOrigin = security::Origin::fromUrl(baseUrl);
 
   for (dom::Element* link : mutableDoc->getElementsByTagName("link")) {
     if (ToLowerAscii(link->getAttribute("rel")) != "stylesheet") continue;
     std::string href = link->getAttribute("href");
     if (href.empty()) continue;
     std::string fullUrl = ResolveRelativeUrl(baseUrl, href);
+
+    // Проверка Mixed Content и CSP style-src
+    auto mc = security::MixedContentBlocker::check(
+        docOrigin, fullUrl, security::ResourceType::Style,
+        csp ? csp->upgradeInsecureRequests() : false,
+        csp ? csp->blockAllMixedContent() : false);
+    if (mc.action == security::MixedContentAction::Block) {
+      mNetworkLog.push_back({"GET", fullUrl, 0, 0, false, true, 0.0});
+      continue;
+    }
+    if (mc.action == security::MixedContentAction::UpgradeToHttps) {
+      fullUrl = mc.upgradedUrl;
+    }
+    if (csp && csp->hasPolicies() &&
+        !csp->allowsLoad(security::ResourceType::Style, fullUrl,
+                         link->getAttribute("nonce"))) {
+      mNetworkLog.push_back({"GET", fullUrl, 0, 0, false, true, 0.0});
+      continue;
+    }
     if (mTracking.shouldBlock(fullUrl, firstHost)) {
       mNetworkLog.push_back({"GET", fullUrl, 0, 0, false, true, 0.0});
       continue;
@@ -488,6 +545,12 @@ std::vector<std::string> BrowserEngine::FetchLinkedStylesheets(
       mNetworkLog.push_back({"GET", fullUrl, resp.statusCode, resp.body.size(),
                              false, false, 0.0});
       if (resp.ok && resp.statusCode >= 200 && resp.statusCode < 300) {
+        // Проверка Subresource Integrity (SRI), если задан атрибут integrity="..."
+        std::string integrity = link->getAttribute("integrity");
+        if (!integrity.empty()) {
+          auto sri = security::VerifySubresourceIntegrity(integrity, resp.body);
+          if (!sri.valid) continue;
+        }
         sheets.push_back(resp.body);
       }
     }
@@ -499,6 +562,8 @@ bool BrowserEngine::FetchAndDecodeImages(BrowserTab& tab,
                                          std::string_view baseUrl) {
   bool loadedAny = false;
   std::string firstHost = ExtractHost(baseUrl);
+  security::Origin docOrigin = security::Origin::fromUrl(baseUrl);
+  const auto& csp = tab.csp();
 
   for (dom::Element* img : tab.window().document().getElementsByTagName("img")) {
     if (img->decodedImageWidth > 0 && !img->decodedImageRgba.empty()) continue;
@@ -506,6 +571,22 @@ bool BrowserEngine::FetchAndDecodeImages(BrowserTab& tab,
     if (src.empty() || src.rfind("data:", 0) == 0) continue;
 
     std::string fullUrl = ResolveRelativeUrl(baseUrl, src);
+    auto mc = security::MixedContentBlocker::check(
+        docOrigin, fullUrl, security::ResourceType::Image,
+        csp.upgradeInsecureRequests(), csp.blockAllMixedContent());
+    if (mc.action == security::MixedContentAction::Block) {
+      mNetworkLog.push_back({"GET", fullUrl, 0, 0, false, true, 0.0});
+      continue;
+    }
+    if (mc.action == security::MixedContentAction::UpgradeToHttps) {
+      fullUrl = mc.upgradedUrl;
+    }
+    if (csp.hasPolicies() &&
+        !csp.allowsLoad(security::ResourceType::Image, fullUrl)) {
+      mNetworkLog.push_back({"GET", fullUrl, 0, 0, false, true, 0.0});
+      continue;
+    }
+
     if (fullUrl.rfind("http://", 0) == 0 || fullUrl.rfind("https://", 0) == 0) {
       if (mTracking.shouldBlock(fullUrl, firstHost)) {
         mNetworkLog.push_back({"GET", fullUrl, 0, 0, false, true, 0.0});
@@ -738,11 +819,19 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
     return res;
   }
 
-  // Сохраняем Set-Cookie в CookieService и собираем заголовки ответа для кэша
+  // Сохраняем Set-Cookie, извлекаем CSP-заголовки и собираем заголовки ответа для кэша
   network::cache::HeaderList respHeaderList;
+  std::vector<std::string> cspHeaders;
+  std::vector<std::string> cspReportOnlyHeaders;
   for (const auto& entry : httpResp.headers.Entries()) {
-    respHeaderList.emplace_back(entry.header.str(), entry.value);
-    if (ToLowerAscii(entry.header.str()) == "set-cookie") {
+    std::string hName = entry.header.str();
+    std::string hLow = ToLowerAscii(hName);
+    respHeaderList.emplace_back(hName, entry.value);
+    if (hLow == "content-security-policy") {
+      cspHeaders.push_back(entry.value);
+    } else if (hLow == "content-security-policy-report-only") {
+      cspReportOnlyHeaders.push_back(entry.value);
+    } else if (hLow == "set-cookie") {
       std::istringstream iss(entry.value);
       std::string line;
       while (std::getline(iss, line)) {
@@ -757,11 +846,14 @@ NavigationResult BrowserEngine::navigate(std::string_view rawUrl,
   mHttpCache.Store(url, httpResp.statusCode, reqHeaderList, respHeaderList,
                    httpResp.body, nowSec);
 
-  // Загружаем связанные таблицы стилей <link rel="stylesheet">
+  // Загружаем связанные таблицы стилей <link rel="stylesheet"> (с проверкой CSP и SRI)
+  security::csp::CspContext preCsp(security::Origin::fromUrl(url), url);
+  for (const auto& h : cspHeaders) preCsp.appendPolicyHeader(h, false);
   auto preDoc = dom::ParseHtmlDocument(httpResp.body, url);
-  auto extraCss = FetchLinkedStylesheets(*preDoc, url);
+  auto extraCss = FetchLinkedStylesheets(*preDoc, url, &preCsp);
 
-  tab->loadHtml(httpResp.body, url, extraCss, jsEnabled);
+  tab->loadHtml(httpResp.body, url, extraCss, jsEnabled, cspHeaders,
+                cspReportOnlyHeaders);
   FetchAndDecodeImages(*tab, url);
   tab->window().history.pushState(url, tab->title(), "");
   mPlaces.recordVisit(url, tab->title(), nowSec, true);

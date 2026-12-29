@@ -8,6 +8,7 @@
  *   - реальный PNG-кодер (zlib + CRC32) и PPM-кодер
  */
 #include "webrender/swgl.hpp"
+#include "webrender/font_engine.hpp"
 
 #include <zlib.h>
 
@@ -786,6 +787,11 @@ void ApplyFilterOp(Framebuffer& fb, const FilterOp& op) {
 
 LayoutSize MeasureText(std::string_view utf8Text, float fontSize,
                        float fontWeight) {
+  LayoutSize ftSize;
+  if (fonts::FontEngine::instance().measureText(utf8Text, fontSize, fontWeight,
+                                                ftSize)) {
+    return ftSize;
+  }
   auto cps = DecodeUtf8(utf8Text);
   float scale = std::max(0.5f, fontSize / 10.0f);
   float advance = 8.0f * scale * (fontWeight >= 600.0f ? 1.05f : 1.0f);
@@ -795,6 +801,9 @@ LayoutSize MeasureText(std::string_view utf8Text, float fontSize,
 void DrawText(Framebuffer& fb, const TextItem& item,
               const std::vector<ClipRegion>& clips) {
   if (item.text.empty() || item.color.a <= 0.0f) return;
+  if (fonts::FontEngine::instance().drawText(fb, item, clips)) {
+    return;
+  }
   auto cps = DecodeUtf8(item.text);
   float scale = std::max(0.5f, item.fontSize / 10.0f);
   bool bold = (item.fontWeight >= 600.0f);

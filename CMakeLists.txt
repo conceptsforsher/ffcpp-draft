@@ -37,6 +37,7 @@ find_package(Threads REQUIRED)
 set(FFCPP_SUBMODULES
     platform
     network
+    security
     style
     dom
     js

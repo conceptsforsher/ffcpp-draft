@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "dom/a11y_tree.hpp"
 #include "dom/dom.hpp"
 #include "dom/html_parser.hpp"
 #include "style/stylist.hpp"
@@ -457,6 +458,69 @@ void TestWebApis() {
   EXPECT_EQ(ctx->pixels()[idx + 3], 0);
 }
 
+// 10. Тест дерева доступности (Accessibility Tree, W3C HTML-AAM + AccName 1.2)
+void TestAccessibilityTree() {
+  auto doc = dom::ParseHtmlDocument(
+      "<!doctype html><html><head><title>A11y Demo</title></head><body>"
+      "<header><nav aria-label='Primary'><a href='/'>Home</a></nav></header>"
+      "<main>"
+      "  <h1 id='ttl'>Welcome</h1>"
+      "  <p>Intro text</p>"
+      "  <label for='email'>Email Address</label>"
+      "  <input id='email' type='text' required value='user@example.com'/>"
+      "  <button aria-labelledby='ttl' aria-expanded='true'>Ignored</button>"
+      "  <img src='logo.png' alt='Firefox Logo'/>"
+      "  <img src='decor.png' alt=''/>"
+      "  <div aria-hidden='true'><button>Secret</button></div>"
+      "  <div role='alert'>Saved!</div>"
+      "</main>"
+      "</body></html>");
+
+  style::Stylist stylist;
+  doc->computeStyles(stylist, true);
+
+  auto tree = dom::a11y::BuildAccessibilityTree(*doc);
+  EXPECT_TRUE(tree != nullptr);
+  EXPECT_EQ(tree->roleName, "document");
+  EXPECT_EQ(tree->name, "A11y Demo");
+
+  // Заголовок h1 с level=1
+  auto headings = tree->findByRole(dom::a11y::AriaRole::Heading);
+  EXPECT_EQ(headings.size(), size_t{1});
+  EXPECT_EQ(headings[0]->name, "Welcome");
+  EXPECT_EQ(headings[0]->states.headingLevel, 1);
+
+  // Поле ввода связано с <label for="email"> и имеет required=true, value="user@example.com"
+  auto textboxes = tree->findByRole(dom::a11y::AriaRole::TextBox);
+  EXPECT_EQ(textboxes.size(), size_t{1});
+  EXPECT_EQ(textboxes[0]->name, "Email Address");
+  EXPECT_EQ(textboxes[0]->value, "user@example.com");
+  EXPECT_TRUE(textboxes[0]->states.required);
+  EXPECT_TRUE(textboxes[0]->states.focusable);
+
+  // Кнопка: aria-labelledby имеет приоритет над внутренним текстом, aria-hidden кнопка исключена!
+  auto buttons = tree->findByRole(dom::a11y::AriaRole::Button);
+  EXPECT_EQ(buttons.size(), size_t{1});
+  EXPECT_EQ(buttons[0]->name, "Welcome");
+  EXPECT_TRUE(buttons[0]->states.hasExpanded && buttons[0]->states.expanded);
+
+  // Декоративное изображение alt="" пропущено, смысловое alt="Firefox Logo" сохранено
+  auto imgs = tree->findByRole(dom::a11y::AriaRole::Image);
+  EXPECT_EQ(imgs.size(), size_t{1});
+  EXPECT_EQ(imgs[0]->name, "Firefox Logo");
+
+  // Явный role="alert"
+  auto alerts = tree->findByRole(dom::a11y::AriaRole::Alert);
+  EXPECT_EQ(alerts.size(), size_t{1});
+  EXPECT_EQ(alerts[0]->name, "Saved!");
+
+  // JSON-сериализация для DevTools Accessibility Inspector
+  std::string json = tree->toJson();
+  EXPECT_TRUE(json.find("\"role\":\"document\"") != std::string::npos);
+  EXPECT_TRUE(json.find("\"name\":\"Email Address\"") != std::string::npos);
+  EXPECT_TRUE(json.find("Secret") == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -469,6 +533,7 @@ int main() {
   TestMutationObserver();
   TestDomStyloIntegration();
   TestWebApis();
+  TestAccessibilityTree();
 
   std::cout << "[dom_test] Passed: " << gPassed << ", Failed: " << gFailed
             << "\n";

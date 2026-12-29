@@ -15,6 +15,7 @@ target_link_libraries(chrome
         js
         layout
         network
+        security
         widget
     PRIVATE
         ffcpp_warnings

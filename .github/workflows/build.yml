@@ -31,7 +31,7 @@ jobs:
       - name: Установка зависимостей сборки
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build ccache libssl-dev zlib1g-dev libx11-dev libfreetype-dev
+          sudo apt-get install -y cmake ninja-build ccache libssl-dev zlib1g-dev libx11-dev libfreetype-dev fonts-dejavu-core
 
       - name: Кэш ccache (Release)
         uses: actions/cache@v4
@@ -84,7 +84,7 @@ jobs:
       - name: Установка зависимостей сборки
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build ccache libssl-dev zlib1g-dev libx11-dev libfreetype-dev
+          sudo apt-get install -y cmake ninja-build ccache libssl-dev zlib1g-dev libx11-dev libfreetype-dev fonts-dejavu-core
 
       - name: Кэш ccache (ASan/UBSan)
         uses: actions/cache@v4

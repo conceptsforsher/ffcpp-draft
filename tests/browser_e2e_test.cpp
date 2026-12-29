@@ -191,6 +191,22 @@ void TestFullEndToEndHttpBrowser() {
   EXPECT_EQ(imgPx.g, 0x55);
   EXPECT_EQ(imgPx.b, 0);
 
+  // Шаг 7: Интеграция CSP Level 3 (<meta http-equiv>) и Accessibility Tree Inspector
+  tab->loadHtml(
+      "<!doctype html><html><head><title>CSP Secure</title>"
+      "<meta http-equiv='Content-Security-Policy' content=\"script-src 'nonce-ok42'\">"
+      "</head><body>"
+      "<main><h1 id='status'>Safe</h1><button>Launch</button></main>"
+      "<script>document.getElementById('status').textContent = 'HACKED';</script>"
+      "<script nonce='ok42'>document.getElementById('status').textContent = 'Trusted';</script>"
+      "</body></html>",
+      "https://secure.example.test/");
+  EXPECT_EQ(tab->window().document().getElementById("status")->textContent(), "Trusted");
+  EXPECT_TRUE(!tab->csp().violations().empty());
+  std::string a11yJson = tab->dumpAccessibilityTreeJson();
+  EXPECT_TRUE(a11yJson.find("\"role\":\"heading\"") != std::string::npos);
+  EXPECT_TRUE(a11yJson.find("\"name\":\"Launch\"") != std::string::npos);
+
   server.Stop();
 }
 

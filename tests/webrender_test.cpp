@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "webrender/font_engine.hpp"
 #include "webrender/image_decoder.hpp"
 #include "webrender/renderer.hpp"
 #include "webrender/swgl.hpp"
@@ -317,6 +318,55 @@ void TestImageDecoders() {
   EXPECT_EQ(decSvg->rgba[centerIdx + 2], 0);
 }
 
+// 6. Движок шрифтов FreeType2, LRU-кэш глифов и сглаженный UTF-8 (ASCII + кириллица)
+void TestFreeTypeFontEngine() {
+  auto& fe = webrender::fonts::FontEngine::instance();
+#ifdef FFCPP_HAS_FREETYPE
+  EXPECT_TRUE(fe.hasFreeTypeFace());
+  fe.clearCache();
+  uint64_t hitsBefore = fe.cacheHits();
+  uint64_t missesBefore = fe.cacheMisses();
+
+  webrender::LayoutSize sz1{};
+  EXPECT_TRUE(fe.measureText("Firefox C++ Привет", 18.0f, 400.0f, sz1));
+  EXPECT_TRUE(sz1.width > 80.0f);
+  EXPECT_TRUE(sz1.height >= 18.0f);
+  EXPECT_TRUE(fe.cacheMisses() > missesBefore);
+
+  // Повторное измерение того же текста должно попадать в LRU-кэш глифов!
+  webrender::LayoutSize sz2{};
+  EXPECT_TRUE(fe.measureText("Firefox C++ Привет", 18.0f, 400.0f, sz2));
+  EXPECT_TRUE(fe.cacheHits() > hitsBefore);
+  EXPECT_TRUE(std::abs(sz1.width - sz2.width) < 0.01f);
+
+  // Растеризация сглаженного текста (кириллица + латиница + underline)
+  webrender::swgl::Framebuffer fb(320, 64);
+  fb.clear(webrender::ColorF::white());
+  webrender::TextItem ti;
+  ti.origin = {10.0f, 12.0f};
+  ti.text = "Привет, Firefox!";
+  ti.fontSize = 20.0f;
+  ti.color = webrender::ColorF::black();
+  ti.fontWeight = 700.0f;
+  ti.underline = true;
+  EXPECT_TRUE(fe.drawText(fb, ti, {}));
+
+  int darkPx = 0;
+  int antiAliasedPx = 0;
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 320; ++x) {
+      auto p = fb.getPixel(x, y);
+      if (p.r < 40) ++darkPx;
+      else if (p.r < 245) ++antiAliasedPx;
+    }
+  }
+  EXPECT_TRUE(darkPx > 120);
+  EXPECT_TRUE(antiAliasedPx > 50);  // проверяем реальное 8-битное сглаживание FreeType!
+#else
+  (void)fe;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -325,6 +375,7 @@ int main() {
   TestStackingContextFiltersAndBlend();
   TestTextImageHitTestPictureCacheAndPng();
   TestImageDecoders();
+  TestFreeTypeFontEngine();
 
   std::cout << "[webrender_test] Passed: " << gPassed << ", Failed: " << gFailed
             << "\n";

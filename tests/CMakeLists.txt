@@ -12,6 +12,10 @@ add_executable(network_protocols_test network_protocols_test.cpp)
 target_link_libraries(network_protocols_test PRIVATE network)
 add_test(NAME network_protocols_test COMMAND network_protocols_test)
 
+add_executable(security_crypto_test security_crypto_test.cpp)
+target_link_libraries(security_crypto_test PRIVATE security)
+add_test(NAME security_crypto_test COMMAND security_crypto_test)
+
 add_executable(style_test style_test.cpp)
 target_link_libraries(style_test PRIVATE style)
 add_test(NAME style_test COMMAND style_test)
