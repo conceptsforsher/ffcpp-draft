@@ -39,7 +39,7 @@ void CheckImpl(bool cond, const char* expr, const char* file, int line) {
 }
 
 #define EXPECT(cond) CheckImpl((cond), #cond, __FILE__, __LINE__)
-#define EXPECT_EQ(a, b) CheckImpl((a) == (b), #((a) == (b)), __FILE__, __LINE__)
+#define EXPECT_EQ(a, b) CheckImpl((a) == (b), #a " == " #b, __FILE__, __LINE__)
 
 std::vector<uint8_t> HexBytes(std::string_view hex) {
   std::vector<uint8_t> out;
@@ -388,11 +388,12 @@ void TestHpack() {
   {
     std::string enc;
     EncodeInteger(5, 10, enc);
-    EXPECT_EQ(HexBytes(std::string(enc.begin(), enc.end())),
-              HexBytes("0a"));
+    std::vector<uint8_t> encBytes(enc.begin(), enc.end());
+    EXPECT_EQ(encBytes, HexBytes("0a"));
+    auto bytes = HexBytes("0a");
     uint64_t val = 999;
     size_t off = 0;
-    EXPECT(DecodeInteger(HexBytes("0a").data(), 1, off, 5, val));
+    EXPECT(DecodeInteger(bytes.data(), bytes.size(), off, 5, val));
     EXPECT_EQ(val, uint64_t(10));
     EXPECT_EQ(off, size_t(1));
   }
@@ -400,8 +401,8 @@ void TestHpack() {
   {
     std::string enc;
     EncodeInteger(5, 1337, enc);
-    EXPECT_EQ(HexBytes(std::string(enc.begin(), enc.end())),
-              HexBytes("1f 9a 0a"));
+    std::vector<uint8_t> encBytes(enc.begin(), enc.end());
+    EXPECT_EQ(encBytes, HexBytes("1f 9a 0a"));
     auto bytes = HexBytes("1f 9a 0a");
     uint64_t val = 0;
     size_t off = 0;
@@ -413,8 +414,8 @@ void TestHpack() {
   {
     std::string enc;
     EncodeInteger(8, 42, enc);
-    EXPECT_EQ(HexBytes(std::string(enc.begin(), enc.end())),
-              HexBytes("2a"));
+    std::vector<uint8_t> encBytes(enc.begin(), enc.end());
+    EXPECT_EQ(encBytes, HexBytes("2a"));
     auto bytes = HexBytes("2a");
     uint64_t val = 0;
     size_t off = 0;
@@ -423,8 +424,12 @@ void TestHpack() {
   }
 
   // Проверка Хаффмана (включая валидацию padding и EOS).
-  EXPECT_EQ(HuffmanDecode(HexBytes("f1e3c2e5f23a6ba0ab90f4ff"), "www.example.com"),
-            true);
+  {
+    auto huff = HexBytes("f1e3c2e5f23a6ba0ab90f4ff");
+    std::string decoded;
+    EXPECT(HuffmanDecode(huff.data(), huff.size(), decoded));
+    EXPECT_EQ(decoded, std::string("www.example.com"));
+  }
   std::string dummy;
   // Некорректный паддинг (не все единицы в хвосте) должен отвергаться.
   auto badPad = HexBytes("f1e3c2e5f23a6ba0ab90f4fe");
@@ -690,6 +695,7 @@ void TestHttp2() {
   server.SendSettings({{SETTINGS_INITIAL_WINDOW_SIZE, 65535}}, serverOut);
 
   std::string clientOutbound;
+  std::string serverOutbound;
   EXPECT(Succeeded(server.Feed(clientOut, serverOutbound)));
   // Сервер должен был отослать SETTINGS ACK на клиентский SETTINGS.
   EXPECT(serverOutbound.size() >= 9);
@@ -836,7 +842,7 @@ void TestWebSocket() {
   (void)respHead.VisitHeaders(
       [&](std::string_view n, std::string_view v) -> network::http::HttpStatus {
         return respHeaders.SetHeader(
-            std::string(n), n, v, false,
+            network::http::HeaderAtom{n}, n, v, false,
             network::http::HttpHeaderArray::HeaderVariety::eVarietyResponse);
       });
   auto check = ValidateHandshakeResponse(

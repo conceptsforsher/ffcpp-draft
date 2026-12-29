@@ -515,7 +515,7 @@ bool ReadHttpResponse(IoStream& stream, int timeoutMs, const ParsedHttpUrl& url,
     outHeaders.Clear();
     (void)outHead.VisitHeaders(
         [&](std::string_view name, std::string_view val) -> HttpStatus {
-          HeaderAtom atom(std::string(name));
+          HeaderAtom atom{std::string(name)};
           return outHeaders.SetHeader(atom, name, val, false,
                                       HttpHeaderArray::HeaderVariety::eVarietyResponse);
         },
