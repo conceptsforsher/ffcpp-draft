@@ -38,6 +38,7 @@ set(FFCPP_SUBMODULES
     platform
     network
     security
+    storage
     style
     dom
     js
@@ -47,6 +48,7 @@ set(FFCPP_SUBMODULES
     ipc
     widget
     chrome
+    devtools
     headless
     browser
 )

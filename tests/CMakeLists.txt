@@ -51,3 +51,11 @@ add_test(NAME compositor_ipc_widget_test COMMAND compositor_ipc_widget_test)
 add_executable(browser_e2e_test browser_e2e_test.cpp)
 target_link_libraries(browser_e2e_test PRIVATE chrome)
 add_test(NAME browser_e2e_test COMMAND browser_e2e_test)
+
+add_executable(storage_forms_test storage_forms_test.cpp)
+target_link_libraries(storage_forms_test PRIVATE storage dom)
+add_test(NAME storage_forms_test COMMAND storage_forms_test)
+
+add_executable(devtools_test devtools_test.cpp)
+target_link_libraries(devtools_test PRIVATE devtools)
+add_test(NAME devtools_test COMMAND devtools_test)

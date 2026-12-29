@@ -4,6 +4,7 @@ add_library(dom STATIC
     dom.cpp
     html_parser.cpp
     a11y_tree.cpp
+    forms.cpp
 )
 
 target_include_directories(dom
