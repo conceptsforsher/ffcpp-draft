@@ -40,6 +40,7 @@ set(FFCPP_SUBMODULES
     security
     storage
     media
+    wasm
     style
     dom
     js

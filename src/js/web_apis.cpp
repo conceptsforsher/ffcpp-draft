@@ -28,6 +28,7 @@
 #include "platform/encoding/encoding_rs.hpp"
 #include "security/origin.hpp"
 #include "security/webcrypto.hpp"
+#include "wasm/wasm_engine.hpp"
 
 namespace js {
 
@@ -986,6 +987,85 @@ void DomBridge::InstallWebPlatformApis() {
         return Value::String(mWindow.document().url);
       })));
   defGlobal("location", Value::Object(locObj));
+
+  // 14. WebAssembly (WebAssembly.validate + WebAssembly.instantiate поверх src/wasm/)
+  auto extractWasmBytes = [](const Value& v) -> std::vector<uint8_t> {
+    if (v.isObject() && v.objVal) {
+      if (v.objVal->kind() == ObjectKind::TypedArray) return v.objVal->rawBytes;
+      if (v.objVal->kind() == ObjectKind::Array) {
+        std::vector<uint8_t> out;
+        out.reserve(v.objVal->elements.size());
+        for (const auto& el : v.objVal->elements) {
+          out.push_back(static_cast<uint8_t>(el.toNumber()));
+        }
+        return out;
+      }
+    }
+    return {};
+  };
+
+  JsObject* wasmObj = mRt.newObject();
+  wasmObj->defineData("validate", Value::Object(mRt.newNativeFunction(
+      "validate", [extractWasmBytes](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.empty()) return Value::Bool(false);
+        auto bytes = extractWasmBytes(a[0]);
+        return Value::Bool(wasm::ValidateModule(bytes));
+      })));
+  wasmObj->defineData("instantiate", Value::Object(mRt.newNativeFunction(
+      "instantiate", [extractWasmBytes](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.empty()) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "WebAssembly.instantiate requires bytes")));
+          return Value::Object(prom);
+        }
+        auto bytes = extractWasmBytes(a[0]);
+        auto dec = wasm::DecodeModule(bytes);
+        if (!dec.ok) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("CompileError", dec.error)));
+          return Value::Object(prom);
+        }
+        auto [inst, err] = wasm::Instance::Instantiate(dec.module);
+        if (!inst) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("LinkError", err)));
+          return Value::Object(prom);
+        }
+
+        JsObject* exportsObj = rt.newObject();
+        for (const auto& fnName : inst->exportedFunctionNames()) {
+          exportsObj->defineData(
+              fnName,
+              Value::Object(rt.newNativeFunction(
+                  fnName, [inst, fnName](Runtime& r, Value, const std::vector<Value>& callArgs) {
+                    std::vector<wasm::Value> wArgs;
+                    wArgs.reserve(callArgs.size());
+                    for (const auto& ca : callArgs) {
+                      wArgs.push_back(wasm::Value::I32(static_cast<int32_t>(ca.toNumber())));
+                    }
+                    auto res = inst->callExport(fnName, wArgs);
+                    if (!res.ok) {
+                      r.throwError("RuntimeError", res.trapMessage);
+                    }
+                    if (res.results.empty()) return Value::Undefined();
+                    const auto& rv = res.results[0];
+                    switch (rv.type) {
+                      case wasm::ValType::I32: return Value::Number(static_cast<double>(rv.v.i32));
+                      case wasm::ValType::I64: return Value::Number(static_cast<double>(rv.v.i64));
+                      case wasm::ValType::F32: return Value::Number(static_cast<double>(rv.v.f32));
+                      case wasm::ValType::F64: return Value::Number(rv.v.f64);
+                      default: return Value::Undefined();
+                    }
+                  })));
+        }
+        JsObject* instObj = rt.newObject();
+        instObj->defineData("exports", Value::Object(exportsObj));
+        JsObject* modObj = rt.newObject();
+        JsObject* resObj = rt.newObject();
+        resObj->defineData("module", Value::Object(modObj));
+        resObj->defineData("instance", Value::Object(instObj));
+        rt.resolvePromise(prom, Value::Object(resObj));
+        return Value::Object(prom);
+      })));
+  defGlobal("WebAssembly", Value::Object(wasmObj));
 }
 
 }  // namespace js

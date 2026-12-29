@@ -945,8 +945,6 @@ std::string EscapeJsString(std::string_view aInput) {
   return out;
 }
 
-}  // namespace
-
 bool Preferences::LoadPrefsJs(std::string_view aContent) {
   PrefsJsParser parser(aContent, *this);
   return parser.Parse();

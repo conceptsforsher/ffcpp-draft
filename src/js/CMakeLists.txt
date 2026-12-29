@@ -19,6 +19,7 @@ target_link_libraries(js
         dom
         platform
         security
+        wasm
     PRIVATE
         ffcpp_warnings
 )
