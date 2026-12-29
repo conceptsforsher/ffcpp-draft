@@ -1370,7 +1370,7 @@ void DomBridge::InstallWebPlatformApis() {
       })));
   defGlobal("location", Value::Object(locObj));
 
-  // 14. WebAssembly (WebAssembly.validate + WebAssembly.instantiate поверх src/wasm/)
+  // 14. WebAssembly (validate, compile, Module, Instance, instantiate с JS-импортами и Memory)
   auto extractWasmBytes = [](const Value& v) -> std::vector<uint8_t> {
     if (v.isObject() && v.objVal) {
       if (v.objVal->kind() == ObjectKind::TypedArray) return v.objVal->rawBytes;
@@ -1386,6 +1386,146 @@ void DomBridge::InstallWebPlatformApis() {
     return {};
   };
 
+  auto wasmValToJs = [](const wasm::Value& rv) -> Value {
+    switch (rv.type) {
+      case wasm::ValType::I32: return Value::Number(static_cast<double>(rv.v.i32));
+      case wasm::ValType::I64: return Value::Number(static_cast<double>(rv.v.i64));
+      case wasm::ValType::F32: return Value::Number(static_cast<double>(rv.v.f32));
+      case wasm::ValType::F64: return Value::Number(rv.v.f64);
+      default: return Value::Undefined();
+    }
+  };
+
+  auto jsToWasmVal = [](const Value& v, wasm::ValType t) -> wasm::Value {
+    switch (t) {
+      case wasm::ValType::I32: return wasm::Value::I32(v.toInt32());
+      case wasm::ValType::I64: return wasm::Value::I64(static_cast<int64_t>(v.toNumber()));
+      case wasm::ValType::F32: return wasm::Value::F32(static_cast<float>(v.toNumber()));
+      case wasm::ValType::F64: return wasm::Value::F64(v.toNumber());
+      default: return wasm::Value::I32(v.toInt32());
+    }
+  };
+
+  auto buildWasmImportObject = [wasmValToJs, jsToWasmVal](
+                                   Runtime& rt, const wasm::Module& mod,
+                                   const Value& jsImportObj) -> wasm::ImportObject {
+    wasm::ImportObject impObj;
+    if (!jsImportObj.isObject() || !jsImportObj.objVal) return impObj;
+    for (const auto& imp : mod.imports) {
+      if (imp.kind != wasm::ExternalKind::Func) continue;
+      Value modVal = jsImportObj.objVal->get(imp.module, &rt, jsImportObj.objVal);
+      if (!modVal.isObject() || !modVal.objVal) continue;
+      Value fnVal = modVal.objVal->get(imp.name, &rt, modVal.objVal);
+      if (!fnVal.isCallable()) continue;
+
+      wasm::FuncType sig;
+      if (imp.typeIndex < mod.types.size()) sig = mod.types[imp.typeIndex];
+      impObj[imp.module][imp.name] =
+          [&rt, fnVal, sig, wasmValToJs, jsToWasmVal](
+              const std::vector<wasm::Value>& wArgs) -> wasm::ExecResult {
+        wasm::ExecResult er;
+        std::vector<Value> jArgs;
+        jArgs.reserve(wArgs.size());
+        for (const auto& wa : wArgs) jArgs.push_back(wasmValToJs(wa));
+        try {
+          Value ret = rt.call(fnVal, Value::Undefined(), jArgs);
+          if (!sig.results.empty()) {
+            er.results.push_back(jsToWasmVal(ret, sig.results[0]));
+          }
+          er.ok = true;
+        } catch (const JsException& ex) {
+          er.ok = false;
+          er.trapMessage = ex.thrown.toString();
+        }
+        return er;
+      };
+    }
+    return impObj;
+  };
+
+  auto wrapWasmInstance = [wasmValToJs, jsToWasmVal](
+                              Runtime& rt, const std::shared_ptr<wasm::Module>& mod,
+                              const std::shared_ptr<wasm::Instance>& inst) -> JsObject* {
+    JsObject* exportsObj = rt.newObject();
+    uint32_t importedCnt = mod->importedFuncCount();
+    for (const auto& exp : mod->exports) {
+      if (exp.kind == wasm::ExternalKind::Func) {
+        std::string fnName = exp.name;
+        wasm::FuncType sig;
+        if (exp.index < importedCnt) {
+          uint32_t fi = 0;
+          for (const auto& imp : mod->imports) {
+            if (imp.kind == wasm::ExternalKind::Func) {
+              if (fi == exp.index && imp.typeIndex < mod->types.size()) {
+                sig = mod->types[imp.typeIndex];
+              }
+              ++fi;
+            }
+          }
+        } else {
+          uint32_t localIdx = exp.index - importedCnt;
+          if (localIdx < mod->funcTypeIndices.size()) {
+            uint32_t ti = mod->funcTypeIndices[localIdx];
+            if (ti < mod->types.size()) sig = mod->types[ti];
+          }
+        }
+        exportsObj->defineData(
+            fnName,
+            Value::Object(rt.newNativeFunction(
+                fnName, [inst, fnName, sig, wasmValToJs, jsToWasmVal](
+                            Runtime& r, Value, const std::vector<Value>& callArgs) {
+                  std::vector<wasm::Value> wArgs;
+                  wArgs.reserve(callArgs.size());
+                  for (size_t i = 0; i < callArgs.size(); ++i) {
+                    wasm::ValType vt = (i < sig.params.size()) ? sig.params[i]
+                                                               : wasm::ValType::I32;
+                    wArgs.push_back(jsToWasmVal(callArgs[i], vt));
+                  }
+                  auto res = inst->callExport(fnName, wArgs);
+                  if (!res.ok) {
+                    r.throwError("RuntimeError", res.trapMessage);
+                  }
+                  if (res.results.empty()) return Value::Undefined();
+                  return wasmValToJs(res.results[0]);
+                })));
+      } else if (exp.kind == wasm::ExternalKind::Memory) {
+        auto* memObj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+        memObj->hostTag = "WebAssemblyMemory";
+        memObj->hostGetter = [inst](Runtime& r, const std::string& k) -> std::optional<Value> {
+          if (k == "buffer") {
+            auto* ta = r.newTypedArray(TypedArrayKind::Uint8, inst->memory().size());
+            ta->rawBytes = inst->memory();
+            return Value::Object(ta);
+          }
+          if (k == "byteLength") {
+            return Value::Number(static_cast<double>(inst->memory().size()));
+          }
+          return std::nullopt;
+        };
+        exportsObj->defineData(exp.name, Value::Object(memObj));
+      } else if (exp.kind == wasm::ExternalKind::Global) {
+        if (auto gv = inst->getExportedGlobal(exp.name)) {
+          auto* gObj = rt.newObject();
+          gObj->defineData("value", wasmValToJs(*gv));
+          exportsObj->defineData(exp.name, Value::Object(gObj));
+        }
+      }
+    }
+    JsObject* instObj = rt.newObject();
+    instObj->defineData("exports", Value::Object(exportsObj));
+    return instObj;
+  };
+
+  auto wrapWasmModule = [](Runtime& rt, std::shared_ptr<wasm::Module> mod) -> JsObject* {
+    auto* modObj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+    modObj->hostTag = "WebAssemblyModule";
+    modObj->hostPtr = mod.get();
+    modObj->hostGetter = [mod](Runtime&, const std::string&) -> std::optional<Value> {
+      return std::nullopt;
+    };
+    return modObj;
+  };
+
   JsObject* wasmObj = mRt.newObject();
   wasmObj->defineData("validate", Value::Object(mRt.newNativeFunction(
       "validate", [extractWasmBytes](Runtime&, Value, const std::vector<Value>& a) {
@@ -1393,8 +1533,31 @@ void DomBridge::InstallWebPlatformApis() {
         auto bytes = extractWasmBytes(a[0]);
         return Value::Bool(wasm::ValidateModule(bytes));
       })));
+  wasmObj->defineData("Module", Value::Object(mRt.newNativeFunction(
+      "Module", [extractWasmBytes, wrapWasmModule](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty()) rt.throwError("TypeError", "WebAssembly.Module requires bytes");
+        auto dec = wasm::DecodeModule(extractWasmBytes(a[0]));
+        if (!dec.ok) rt.throwError("CompileError", dec.error);
+        return Value::Object(wrapWasmModule(rt, dec.module));
+      })));
+  wasmObj->defineData("compile", Value::Object(mRt.newNativeFunction(
+      "compile", [extractWasmBytes, wrapWasmModule](Runtime& rt, Value, const std::vector<Value>& a) {
+        JsObject* prom = rt.newPromise();
+        if (a.empty()) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "WebAssembly.compile requires bytes")));
+          return Value::Object(prom);
+        }
+        auto dec = wasm::DecodeModule(extractWasmBytes(a[0]));
+        if (!dec.ok) {
+          rt.rejectPromise(prom, Value::Object(rt.newError("CompileError", dec.error)));
+          return Value::Object(prom);
+        }
+        rt.resolvePromise(prom, Value::Object(wrapWasmModule(rt, dec.module)));
+        return Value::Object(prom);
+      })));
   wasmObj->defineData("instantiate", Value::Object(mRt.newNativeFunction(
-      "instantiate", [extractWasmBytes](Runtime& rt, Value, const std::vector<Value>& a) {
+      "instantiate", [extractWasmBytes, buildWasmImportObject, wrapWasmInstance, wrapWasmModule](
+                         Runtime& rt, Value, const std::vector<Value>& a) {
         JsObject* prom = rt.newPromise();
         if (a.empty()) {
           rt.rejectPromise(prom, Value::Object(rt.newError("TypeError", "WebAssembly.instantiate requires bytes")));
@@ -1406,41 +1569,18 @@ void DomBridge::InstallWebPlatformApis() {
           rt.rejectPromise(prom, Value::Object(rt.newError("CompileError", dec.error)));
           return Value::Object(prom);
         }
-        auto [inst, err] = wasm::Instance::Instantiate(dec.module);
+        wasm::ImportObject impObj;
+        if (a.size() >= 2 && a[1].isObject()) {
+          impObj = buildWasmImportObject(rt, *dec.module, a[1]);
+        }
+        auto [inst, err] = wasm::Instance::Instantiate(dec.module, std::move(impObj));
         if (!inst) {
           rt.rejectPromise(prom, Value::Object(rt.newError("LinkError", err)));
           return Value::Object(prom);
         }
 
-        JsObject* exportsObj = rt.newObject();
-        for (const auto& fnName : inst->exportedFunctionNames()) {
-          exportsObj->defineData(
-              fnName,
-              Value::Object(rt.newNativeFunction(
-                  fnName, [inst, fnName](Runtime& r, Value, const std::vector<Value>& callArgs) {
-                    std::vector<wasm::Value> wArgs;
-                    wArgs.reserve(callArgs.size());
-                    for (const auto& ca : callArgs) {
-                      wArgs.push_back(wasm::Value::I32(static_cast<int32_t>(ca.toNumber())));
-                    }
-                    auto res = inst->callExport(fnName, wArgs);
-                    if (!res.ok) {
-                      r.throwError("RuntimeError", res.trapMessage);
-                    }
-                    if (res.results.empty()) return Value::Undefined();
-                    const auto& rv = res.results[0];
-                    switch (rv.type) {
-                      case wasm::ValType::I32: return Value::Number(static_cast<double>(rv.v.i32));
-                      case wasm::ValType::I64: return Value::Number(static_cast<double>(rv.v.i64));
-                      case wasm::ValType::F32: return Value::Number(static_cast<double>(rv.v.f32));
-                      case wasm::ValType::F64: return Value::Number(rv.v.f64);
-                      default: return Value::Undefined();
-                    }
-                  })));
-        }
-        JsObject* instObj = rt.newObject();
-        instObj->defineData("exports", Value::Object(exportsObj));
-        JsObject* modObj = rt.newObject();
+        JsObject* instObj = wrapWasmInstance(rt, dec.module, inst);
+        JsObject* modObj = wrapWasmModule(rt, dec.module);
         JsObject* resObj = rt.newObject();
         resObj->defineData("module", Value::Object(modObj));
         resObj->defineData("instance", Value::Object(instObj));

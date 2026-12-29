@@ -1774,6 +1774,64 @@ void BrowserChromeWindow::HandleMouse(const widget::MouseEvent& ev) {
 }
 
 void BrowserChromeWindow::HandleKey(const widget::KeyEvent& ev) {
+  // Стандартные горячие клавиши Mozilla Firefox (Ctrl+T/W/L/R/+/-/0, Alt+Left/Right)
+  if (ev.pressed && ev.ctrl && ev.code == widget::KeyCode::Character && !ev.text.empty()) {
+    char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ev.text[0])));
+    if (ch == 't') {
+      mEngine.openTab("about:home");
+      mUrlBar.focused = true;
+      SyncChromeState();
+      return;
+    }
+    if (ch == 'w') {
+      if (auto* act = mEngine.activeTab()) {
+        mEngine.closeTab(act->id());
+        if (mEngine.tabs().empty()) mEngine.openTab("about:home");
+        SyncChromeState();
+      }
+      return;
+    }
+    if (ch == 'l') {
+      mUrlBar.focused = true;
+      return;
+    }
+    if (ch == 'r') {
+      mEngine.reload();
+      SyncChromeState();
+      return;
+    }
+    if (ch == '+' || ch == '=') {
+      if (auto* act = mEngine.activeTab()) {
+        float curZoom = act->compositor().apz().zoom();
+        act->compositor().apz().setZoom(curZoom * 1.1f);
+      }
+      return;
+    }
+    if (ch == '-') {
+      if (auto* act = mEngine.activeTab()) {
+        float curZoom = act->compositor().apz().zoom();
+        act->compositor().apz().setZoom(curZoom / 1.1f);
+      }
+      return;
+    }
+    if (ch == '0') {
+      if (auto* act = mEngine.activeTab()) {
+        act->compositor().apz().setZoom(1.0f);
+      }
+      return;
+    }
+  }
+  if (ev.pressed && ev.alt && ev.code == widget::KeyCode::ArrowLeft) {
+    mEngine.goBack();
+    SyncChromeState();
+    return;
+  }
+  if (ev.pressed && ev.alt && ev.code == widget::KeyCode::ArrowRight) {
+    mEngine.goForward();
+    SyncChromeState();
+    return;
+  }
+
   if (mUrlBar.handleKey(ev)) return;
   if (ev.code == widget::KeyCode::PageDown && mEngine.activeTab()) {
     mEngine.activeTab()->scrollBy(0.0f, 300.0f);

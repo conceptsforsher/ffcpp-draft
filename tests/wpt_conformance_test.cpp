@@ -169,12 +169,98 @@ void TestLiveXhrAndCharsetTranscoding() {
   server.Stop();
 }
 
+void TestWebAssemblyJsImportsMemoryAndChromeHotkeys() {
+  // 1. WebAssembly.instantiate с JS-импортом env.scale(i32)->i32 и экспортом memory
+  // Модуль:
+  //   type 0: (i32) -> (i32)
+  //   import 0: env.scale : type 0
+  //   func 1 (export "run"): (param x: i32) (result i32) {
+  //     local.get 0; call 0; local.tee 0;
+  //     i32.const 0; local.get 0; i32.store;
+  //     local.get 0
+  //   }
+  //   memory 0 (min 1 page, export "memory")
+  dom::Window win;
+  win.setDocument(dom::ParseHtmlDocument("<html><body></body></html>", "https://wasm.example/"));
+  js::Runtime rt;
+  js::DomBridge bridge(rt, win);
+
+  auto r = rt.evaluate(R"JS(
+    let wasmOut = "";
+    const bytes = new Uint8Array([
+      0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+      // Type section: 1 type (i32)->(i32)
+      0x01,0x06, 0x01, 0x60, 0x01,0x7F, 0x01,0x7F,
+      // Import section: env.scale func type 0
+      0x02,0x0D, 0x01, 0x03,0x65,0x6E,0x76, 0x05,0x73,0x63,0x61,0x6C,0x65, 0x00,0x00,
+      // Function section: 1 local func of type 0
+      0x03,0x02, 0x01, 0x00,
+      // Memory section: 1 memory min 1 page
+      0x05,0x03, 0x01, 0x00,0x01,
+      // Export section: "run" -> func 1, "memory" -> mem 0
+      0x07,0x10, 0x02,
+        0x03,0x72,0x75,0x6E, 0x00,0x01,
+        0x06,0x6D,0x65,0x6D,0x6F,0x72,0x79, 0x02,0x00,
+      // Code section: call 0 -> i32.store at 0 -> return (body=17B=0x11, section=19B=0x13)
+      0x0A,0x13, 0x01, 0x11, 0x00,
+        0x20,0x00,       // local.get 0
+        0x10,0x00,       // call 0 (env.scale)
+        0x21,0x00,       // local.set 0
+        0x41,0x00,       // i32.const 0
+        0x20,0x00,       // local.get 0
+        0x36,0x02,0x00,  // i32.store align=2 offset=0
+        0x20,0x00,       // local.get 0
+        0x0B
+    ]);
+    WebAssembly.instantiate(bytes, { env: { scale: (x) => x * 3 + 1 } })
+      .then(({ instance }) => {
+        const res = instance.exports.run(14);  // 14*3+1 = 43
+        const memByte = instance.exports.memory.buffer[0];
+        wasmOut = res + "|" + memByte + "|" + instance.exports.memory.byteLength;
+      });
+  )JS");
+  rt.drainMicrotasks();
+  EXPECT_TRUE(r.ok);
+  auto check = rt.evaluate("wasmOut;");
+  EXPECT_TRUE(check.ok);
+  EXPECT_EQ(check.value.toString(), "43|43|65536");
+
+  // 2. Горячие клавиши Firefox в BrowserChromeWindow (Ctrl+T, Ctrl+=, Ctrl+0, Ctrl+W)
+  chrome::BrowserChromeWindow winChrome(800, 600, true);
+  EXPECT_TRUE(winChrome.open("Hotkeys"));
+  EXPECT_EQ(winChrome.engine().tabs().size(), size_t{1});
+  auto* hw = dynamic_cast<widget::HeadlessWindow*>(&winChrome.platformWindow());
+  EXPECT_TRUE(hw != nullptr);
+  if (hw) {
+    widget::KeyEvent ctrlT{widget::KeyCode::Character, "t", true, false, false, true};
+    hw->injectKey(ctrlT);
+    EXPECT_TRUE(winChrome.stepEvents());
+    EXPECT_EQ(winChrome.engine().tabs().size(), size_t{2});
+
+    widget::KeyEvent ctrlPlus{widget::KeyCode::Character, "+", true, false, false, true};
+    hw->injectKey(ctrlPlus);
+    EXPECT_TRUE(winChrome.stepEvents());
+    EXPECT_TRUE(winChrome.engine().activeTab()->compositor().apz().zoom() > 1.05f);
+
+    widget::KeyEvent ctrlZero{widget::KeyCode::Character, "0", true, false, false, true};
+    hw->injectKey(ctrlZero);
+    EXPECT_TRUE(winChrome.stepEvents());
+    EXPECT_TRUE(std::abs(winChrome.engine().activeTab()->compositor().apz().zoom() - 1.0f) < 0.01f);
+
+    widget::KeyEvent ctrlW{widget::KeyCode::Character, "w", true, false, false, true};
+    hw->injectKey(ctrlW);
+    EXPECT_TRUE(winChrome.stepEvents());
+    EXPECT_EQ(winChrome.engine().tabs().size(), size_t{1});
+  }
+}
+
 }  // namespace
 
 int main() {
   TestHtml5EntitiesAndDomParser();
   TestCssCascadeL5AndFormControlsRendering();
   TestLiveXhrAndCharsetTranscoding();
+  TestWebAssemblyJsImportsMemoryAndChromeHotkeys();
 
   std::cout << "[wpt_conformance_test] Passed: " << gPassed
             << ", Failed: " << gFailed << "\n";

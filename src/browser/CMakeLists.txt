@@ -7,5 +7,7 @@ add_executable(firefox-browser
 target_link_libraries(firefox-browser
     PRIVATE
         chrome
+        devtools
+        extensions
         ffcpp_warnings
 )
