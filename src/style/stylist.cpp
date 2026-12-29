@@ -454,12 +454,12 @@ bool Stylist::apply_keyframe_animation(
   if (!stA.width.is_auto && !stB.width.is_auto &&
       !stA.width.is_percentage && !stB.width.is_percentage) {
     style.width = values::specified::LengthPercentage::px(
-        lerp(stA.width.value, stB.width.value, localT));
+        lerp(stA.width.resolve(0.0f), stB.width.resolve(0.0f), localT));
   }
   if (!stA.height.is_auto && !stB.height.is_auto &&
       !stA.height.is_percentage && !stB.height.is_percentage) {
     style.height = values::specified::LengthPercentage::px(
-        lerp(stA.height.value, stB.height.value, localT));
+        lerp(stA.height.resolve(0.0f), stB.height.resolve(0.0f), localT));
   }
   if (stA.left && stB.left) style.left = lerp(*stA.left, *stB.left, localT);
   if (stA.top && stB.top) style.top = lerp(*stA.top, *stB.top, localT);
