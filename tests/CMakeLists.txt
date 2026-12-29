@@ -59,3 +59,7 @@ add_test(NAME storage_forms_test COMMAND storage_forms_test)
 add_executable(devtools_test devtools_test.cpp)
 target_link_libraries(devtools_test PRIVATE devtools)
 add_test(NAME devtools_test COMMAND devtools_test)
+
+add_executable(media_audio_test media_audio_test.cpp)
+target_link_libraries(media_audio_test PRIVATE media)
+add_test(NAME media_audio_test COMMAND media_audio_test)

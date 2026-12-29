@@ -197,6 +197,7 @@ class IdbTransaction {
   void abort();
 
  private:
+  friend class IdbDatabase;
   bool IsStoreInScope(const std::string& name) const;
   IdbStatus WriteRecord(const std::string& storeName, std::string valueJson,
                         std::optional<IdbKey> explicitKey, bool failIfExists,

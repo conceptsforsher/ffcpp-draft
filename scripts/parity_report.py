@@ -15,6 +15,7 @@ UPSTREAM_MAP = {
     "network": "netwerk/base/, netwerk/protocol/http/, netwerk/cookie/, netwerk/dns/, netwerk/cache2/, neqo/",
     "security": "dom/security/ (CSP3, SRI, MixedContent), netwerk/protocol/http/CORS, dom/crypto/ (WebCrypto)",
     "storage": "dom/indexedDB/, dom/quota/QuotaManager, storage/",
+    "media": "dom/media/wave/, dom/media/webaudio/ (FFT/Biquad/Graph), dom/media/mediasource/",
     "style": "servo/components/style/, third_party/rust/cssparser/, third_party/rust/selectors/",
     "dom": "parser/html/, dom/base/, dom/html/ (Forms), dom/events/, dom/bindings/, dom/canvas/, accessible/",
     "js": "js/src/frontend/, js/src/vm/, js/src/gc/, js/src/builtin/, dom/fetch/, dom/url/",

@@ -39,6 +39,7 @@ set(FFCPP_SUBMODULES
     network
     security
     storage
+    media
     style
     dom
     js
