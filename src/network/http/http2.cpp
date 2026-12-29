@@ -136,6 +136,18 @@ void Http2Stream::AppendData(const uint8_t* data, size_t len, bool endStream) {
 
 void Http2Stream::SetResponseHeaders(
     const hpack::HpackDecoder::DecodeResult& decoded) {
+  if (!decoded.method.empty()) {
+    mRequestMethod = decoded.method;
+  }
+  if (!decoded.path.empty()) {
+    mRequestPath = decoded.path;
+  }
+  if (!decoded.host.empty()) {
+    mRequestHost = decoded.host;
+  }
+  if (!decoded.scheme.empty()) {
+    mRequestScheme = decoded.scheme;
+  }
   mResponseHead.Reset();
   if (!decoded.status.empty()) {
     uint16_t code = 200;

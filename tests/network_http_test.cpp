@@ -974,7 +974,9 @@ void TestWebSocket() {
     bigPing.opcode = Opcode::Ping;
     bigPing.payload.assign(126, 'x');
     EncodeFrame(bigPing, true, wire);
-    EXPECT_EQ(cliDec.Feed(wire, msgs, pongs), FrameError::ControlFrameTooLarge);
+    FrameDecoder cliDecBig(false);
+    EXPECT_EQ(cliDecBig.Feed(wire, msgs, pongs),
+              FrameError::ControlFrameTooLarge);
 
     // Неминимальная длина: заголовок 0x81 0x7e 0x00 0x05 (len=5 в 16-бит поле).
     wire.assign("\x81\x7e\x00\x05hello", 9);
