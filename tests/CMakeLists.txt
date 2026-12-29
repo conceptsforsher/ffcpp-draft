@@ -27,3 +27,7 @@ add_test(NAME style_full_test COMMAND style_full_test)
 add_executable(dom_test dom_test.cpp)
 target_link_libraries(dom_test PRIVATE dom)
 add_test(NAME dom_test COMMAND dom_test)
+
+add_executable(js_test js_test.cpp)
+target_link_libraries(js_test PRIVATE js)
+add_test(NAME js_test COMMAND js_test)

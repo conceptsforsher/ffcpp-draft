@@ -1,0 +1,664 @@
+/* MPL 2.0 - js/dom_bridge
+ *
+ * Реализация живых WebIDL-привязок DOM <-> JS (аналог dom/bindings/).
+ */
+#include "js/dom_bridge.hpp"
+
+#include <cctype>
+
+namespace js {
+
+namespace {
+
+// Конвертация CSS camelCase (backgroundColor) -> kebab-case (background-color).
+std::string CamelToKebab(std::string_view prop) {
+  std::string out;
+  out.reserve(prop.size() + 4);
+  for (char c : prop) {
+    if (std::isupper(static_cast<unsigned char>(c))) {
+      out.push_back('-');
+      out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+dom::Node* UnwrapNode(const Value& v) {
+  if (!v.isObject() || v.objVal->kind() != ObjectKind::Host) return nullptr;
+  if (v.objVal->hostTag == "Element" || v.objVal->hostTag == "Text" ||
+      v.objVal->hostTag == "Node" || v.objVal->hostTag == "DocumentFragment") {
+    return static_cast<dom::Node*>(v.objVal->hostPtr);
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+DomBridge::DomBridge(Runtime& rt, dom::Window& window)
+    : mRt(rt), mWindow(window) {
+  InstallWindowBindings();
+}
+
+void DomBridge::InstallWindowBindings() {
+  auto defGlobal = [&](const std::string& name, Value v) {
+    mRt.globalObject()->defineData(name, v);
+    mRt.globalEnv()->define(name, std::move(v), false, true);
+  };
+
+  JsObject* docObj = BuildDocumentObject();
+  JsObject* localSt = BuildStorageObject(mWindow.localStorage);
+  JsObject* sessionSt = BuildStorageObject(mWindow.sessionStorage);
+  JsObject* histObj = BuildHistoryObject(mWindow.history);
+
+  defGlobal("window", Value::Object(mRt.globalObject()));
+  defGlobal("self", Value::Object(mRt.globalObject()));
+  defGlobal("document", Value::Object(docObj));
+  defGlobal("localStorage", Value::Object(localSt));
+  defGlobal("sessionStorage", Value::Object(sessionSt));
+  defGlobal("history", Value::Object(histObj));
+  defGlobal("innerWidth", Value::Number(mWindow.innerWidth));
+  defGlobal("innerHeight", Value::Number(mWindow.innerHeight));
+  defGlobal("scrollX", Value::Number(mWindow.scrollX));
+  defGlobal("scrollY", Value::Number(mWindow.scrollY));
+
+  defGlobal("scrollTo", Value::Object(mRt.newNativeFunction(
+      "scrollTo", [this](Runtime&, Value, const std::vector<Value>& a) {
+        double x = a.size() > 0 ? a[0].toNumber() : 0.0;
+        double y = a.size() > 1 ? a[1].toNumber() : 0.0;
+        mWindow.scrollTo(x, y);
+        mRt.globalObject()->set("scrollX", Value::Number(mWindow.scrollX));
+        mRt.globalObject()->set("scrollY", Value::Number(mWindow.scrollY));
+        return Value::Undefined();
+      })));
+
+  defGlobal("requestAnimationFrame", Value::Object(mRt.newNativeFunction(
+      "requestAnimationFrame", [](Runtime& rt, Value, const std::vector<Value>& a) {
+        if (a.empty() || !a[0].isCallable()) return Value::Number(0);
+        return Value::Number(static_cast<double>(
+            rt.setTimeout(a[0].objVal, 16, {Value::Number(16.0)})));
+      })));
+
+  // Перенаправляем console.* прямо в window.consoleLogs
+  JsObject* consoleObj = mRt.newObject();
+  for (const char* lvl : {"log", "info", "warn", "error"}) {
+    std::string level(lvl);
+    consoleObj->defineData(
+        level,
+        Value::Object(mRt.newNativeFunction(
+            level, [this, level](Runtime& rt, Value, const std::vector<Value>& a) {
+              std::string line;
+              for (size_t i = 0; i < a.size(); ++i) {
+                if (i > 0) line.push_back(' ');
+                line.append(a[i].toString());
+              }
+              std::string formatted =
+                  (level == "log") ? line : ("[" + level + "] " + line);
+              mWindow.consoleLogs.push_back(formatted);
+              rt.consoleOutput.push_back(std::move(formatted));
+              return Value::Undefined();
+            })));
+  }
+  defGlobal("console", Value::Object(consoleObj));
+
+  // Конструктор new Event(type, { bubbles, cancelable })
+  defGlobal("Event", Value::Object(mRt.newNativeFunction(
+      "Event", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string type = a.empty() ? "" : a[0].toString();
+        bool bubbles = false;
+        bool cancelable = false;
+        if (a.size() > 1 && a[1].isObject()) {
+          bubbles = a[1].objVal->get("bubbles", &rt, a[1].objVal).toBoolean();
+          cancelable = a[1].objVal->get("cancelable", &rt, a[1].objVal).toBoolean();
+        }
+        auto ev = std::make_shared<dom::Event>(type, bubbles, cancelable);
+        auto* obj = rt.heap().allocate<JsObject>(ObjectKind::Host, rt.objectProto());
+        obj->hostTag = "OwnedEvent";
+        obj->defineData("type", Value::String(type));
+        obj->defineData("bubbles", Value::Bool(bubbles));
+        obj->defineData("cancelable", Value::Bool(cancelable));
+        obj->defineData("defaultPrevented", Value::Bool(false));
+        obj->defineData("stopPropagation", Value::Object(rt.newNativeFunction(
+            "stopPropagation", [ev](Runtime&, Value, const std::vector<Value>&) {
+              ev->stopPropagation();
+              return Value::Undefined();
+            })));
+        obj->defineData("preventDefault", Value::Object(rt.newNativeFunction(
+            "preventDefault", [ev, obj](Runtime&, Value, const std::vector<Value>&) {
+              ev->preventDefault();
+              obj->set("defaultPrevented", Value::Bool(ev->defaultPrevented()));
+              return Value::Undefined();
+            })));
+        (void)this;
+        return Value::Object(obj);
+      })));
+}
+
+JsObject* DomBridge::BuildDocumentObject() {
+  auto* docObj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  docObj->hostPtr = &mWindow.document();
+  docObj->hostTag = "Document";
+
+  docObj->hostGetter = [this](Runtime&, const std::string& key) -> std::optional<Value> {
+    dom::Document& doc = mWindow.document();
+    if (key == "title") return Value::String(doc.title());
+    if (key == "URL" || key == "url") return Value::String(doc.url);
+    if (key == "documentElement") return Value::Object(wrapElement(doc.documentElement()));
+    if (key == "head") return Value::Object(wrapElement(doc.head()));
+    if (key == "body") return Value::Object(wrapElement(doc.body()));
+    return std::nullopt;
+  };
+  docObj->hostSetter = [this](Runtime&, const std::string& key, const Value& v) -> bool {
+    if (key == "title") {
+      mWindow.document().setTitle(v.toString());
+      return true;
+    }
+    return false;
+  };
+
+  auto defDocFn = [&](const std::string& nm, NativeCallback fn) {
+    docObj->defineData(nm, Value::Object(mRt.newNativeFunction(nm, std::move(fn))));
+  };
+
+  defDocFn("getElementById", [this](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Null();
+    return Value::Object(wrapElement(mWindow.document().getElementById(a[0].toString())));
+  });
+  defDocFn("querySelector", [this](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Null();
+    return Value::Object(wrapElement(mWindow.document().querySelector(a[0].toString())));
+  });
+  defDocFn("querySelectorAll", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+    std::vector<Value> out;
+    if (!a.empty()) {
+      for (auto* el : mWindow.document().querySelectorAll(a[0].toString())) {
+        out.push_back(Value::Object(wrapElement(el)));
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+  defDocFn("getElementsByTagName", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+    std::vector<Value> out;
+    if (!a.empty()) {
+      for (auto* el : mWindow.document().getElementsByTagName(a[0].toString())) {
+        out.push_back(Value::Object(wrapElement(el)));
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+  defDocFn("getElementsByClassName", [this](Runtime& rt, Value, const std::vector<Value>& a) {
+    std::vector<Value> out;
+    if (!a.empty()) {
+      for (auto* el : mWindow.document().getElementsByClassName(a[0].toString())) {
+        out.push_back(Value::Object(wrapElement(el)));
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+
+  // Неподвешенные созданные узлы держим во владении до appendChild/insertBefore
+  auto detachedPool = std::make_shared<std::unordered_map<dom::Node*, std::unique_ptr<dom::Node>>>();
+  defDocFn("createElement", [this, detachedPool](Runtime&, Value, const std::vector<Value>& a) {
+    auto el = mWindow.document().createElement(a.empty() ? "div" : a[0].toString());
+    dom::Element* raw = el.get();
+    (*detachedPool)[raw] = std::move(el);
+    JsObject* wrapped = wrapElement(raw);
+    wrapped->defineData("__poolOwner", Value::Bool(true), true, false, true);
+    return Value::Object(wrapped);
+  });
+  defDocFn("createTextNode", [this, detachedPool](Runtime&, Value, const std::vector<Value>& a) {
+    auto txt = mWindow.document().createTextNode(a.empty() ? "" : a[0].toString());
+    dom::Node* raw = txt.get();
+    (*detachedPool)[raw] = std::move(txt);
+    return Value::Object(wrapNode(raw));
+  });
+
+  // Сохраняем detachedPool в свойстве документа (через замыкание метода __takeDetached)
+  docObj->defineData("__takeDetached", Value::Object(mRt.newNativeFunction(
+      "__takeDetached", [detachedPool](Runtime&, Value, const std::vector<Value>&) {
+        return Value::Number(static_cast<double>(detachedPool->size()));
+      })), false, false, false);
+
+  // Сохраним указатель на пул в mGlobalObj через фабрику в wrapElement
+  mDetachedPool = detachedPool;
+  return docObj;
+}
+
+JsObject* DomBridge::BuildStorageObject(dom::Storage& storage) {
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostTag = "Storage";
+  obj->hostGetter = [&storage](Runtime&, const std::string& key) -> std::optional<Value> {
+    if (key == "length") return Value::Number(static_cast<double>(storage.length()));
+    return std::nullopt;
+  };
+  obj->defineData("getItem", Value::Object(mRt.newNativeFunction(
+      "getItem", [&storage](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.empty()) return Value::Null();
+        auto v = storage.getItem(a[0].toString());
+        return v ? Value::String(*v) : Value::Null();
+      })));
+  obj->defineData("setItem", Value::Object(mRt.newNativeFunction(
+      "setItem", [&storage](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 2) storage.setItem(a[0].toString(), a[1].toString());
+        return Value::Undefined();
+      })));
+  obj->defineData("removeItem", Value::Object(mRt.newNativeFunction(
+      "removeItem", [&storage](Runtime&, Value, const std::vector<Value>& a) {
+        if (!a.empty()) storage.removeItem(a[0].toString());
+        return Value::Undefined();
+      })));
+  obj->defineData("clear", Value::Object(mRt.newNativeFunction(
+      "clear", [&storage](Runtime&, Value, const std::vector<Value>&) {
+        storage.clear();
+        return Value::Undefined();
+      })));
+  return obj;
+}
+
+JsObject* DomBridge::BuildHistoryObject(dom::History& history) {
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostTag = "History";
+  obj->hostGetter = [&history](Runtime&, const std::string& key) -> std::optional<Value> {
+    if (key == "length") return Value::Number(static_cast<double>(history.length()));
+    return std::nullopt;
+  };
+  obj->defineData("pushState", Value::Object(mRt.newNativeFunction(
+      "pushState", [&history](Runtime& rt, Value, const std::vector<Value>& a) {
+        std::string st = a.size() > 0 ? JsonStringify(rt, a[0]) : "";
+        std::string title = a.size() > 1 ? a[1].toString() : "";
+        std::string url = a.size() > 2 ? a[2].toString() : "";
+        history.pushState(std::move(url), std::move(title), std::move(st));
+        return Value::Undefined();
+      })));
+  obj->defineData("back", Value::Object(mRt.newNativeFunction(
+      "back", [&history](Runtime&, Value, const std::vector<Value>&) {
+        history.back();
+        return Value::Undefined();
+      })));
+  obj->defineData("forward", Value::Object(mRt.newNativeFunction(
+      "forward", [&history](Runtime&, Value, const std::vector<Value>&) {
+        history.forward();
+        return Value::Undefined();
+      })));
+  return obj;
+}
+
+JsObject* DomBridge::BuildStyleProxy(dom::Element* el) {
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostTag = "CSSStyleDeclaration";
+  obj->hostGetter = [el](Runtime&, const std::string& key) -> std::optional<Value> {
+    if (key == "setProperty" || key == "getPropertyValue") return std::nullopt;
+    return Value::String(el->getInlineStyle(CamelToKebab(key)));
+  };
+  obj->hostSetter = [el](Runtime&, const std::string& key, const Value& v) -> bool {
+    el->setInlineStyle(CamelToKebab(key), v.toString());
+    return true;
+  };
+  obj->defineData("setProperty", Value::Object(mRt.newNativeFunction(
+      "setProperty", [el](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 2) el->setInlineStyle(a[0].toString(), a[1].toString());
+        return Value::Undefined();
+      })));
+  obj->defineData("getPropertyValue", Value::Object(mRt.newNativeFunction(
+      "getPropertyValue", [el](Runtime&, Value, const std::vector<Value>& a) {
+        return Value::String(a.empty() ? "" : el->getInlineStyle(a[0].toString()));
+      })));
+  return obj;
+}
+
+JsObject* DomBridge::BuildClassListProxy(dom::Element* el) {
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostTag = "DOMTokenList";
+  obj->hostGetter = [el](Runtime&, const std::string& key) -> std::optional<Value> {
+    if (key == "length") return Value::Number(static_cast<double>(el->classList().length()));
+    return std::nullopt;
+  };
+  obj->defineData("add", Value::Object(mRt.newNativeFunction(
+      "add", [el](Runtime&, Value, const std::vector<Value>& a) {
+        for (const auto& v : a) el->classList().add(v.toString());
+        return Value::Undefined();
+      })));
+  obj->defineData("remove", Value::Object(mRt.newNativeFunction(
+      "remove", [el](Runtime&, Value, const std::vector<Value>& a) {
+        for (const auto& v : a) el->classList().remove(v.toString());
+        return Value::Undefined();
+      })));
+  obj->defineData("toggle", Value::Object(mRt.newNativeFunction(
+      "toggle", [el](Runtime&, Value, const std::vector<Value>& a) {
+        return Value::Bool(!a.empty() && el->classList().toggle(a[0].toString()));
+      })));
+  obj->defineData("contains", Value::Object(mRt.newNativeFunction(
+      "contains", [el](Runtime&, Value, const std::vector<Value>& a) {
+        return Value::Bool(!a.empty() && el->classList().contains(a[0].toString()));
+      })));
+  return obj;
+}
+
+JsObject* DomBridge::wrapCanvas2D(dom::Canvas2DContext* ctx) {
+  if (!ctx) return nullptr;
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostPtr = ctx;
+  obj->hostTag = "CanvasRenderingContext2D";
+  obj->hostGetter = [ctx](Runtime&, const std::string& key) -> std::optional<Value> {
+    if (key == "fillStyle") return Value::String(ctx->fillStyle);
+    if (key == "strokeStyle") return Value::String(ctx->strokeStyle);
+    if (key == "lineWidth") return Value::Number(ctx->lineWidth);
+    if (key == "globalAlpha") return Value::Number(ctx->globalAlpha);
+    return std::nullopt;
+  };
+  obj->hostSetter = [ctx](Runtime&, const std::string& key, const Value& v) -> bool {
+    if (key == "fillStyle") { ctx->fillStyle = v.toString(); return true; }
+    if (key == "strokeStyle") { ctx->strokeStyle = v.toString(); return true; }
+    if (key == "lineWidth") { ctx->lineWidth = static_cast<float>(v.toNumber()); return true; }
+    if (key == "globalAlpha") { ctx->globalAlpha = static_cast<float>(v.toNumber()); return true; }
+    return false;
+  };
+  obj->defineData("fillRect", Value::Object(mRt.newNativeFunction(
+      "fillRect", [ctx](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 4) {
+          ctx->fillRect(static_cast<float>(a[0].toNumber()),
+                        static_cast<float>(a[1].toNumber()),
+                        static_cast<float>(a[2].toNumber()),
+                        static_cast<float>(a[3].toNumber()));
+        }
+        return Value::Undefined();
+      })));
+  obj->defineData("strokeRect", Value::Object(mRt.newNativeFunction(
+      "strokeRect", [ctx](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 4) {
+          ctx->strokeRect(static_cast<float>(a[0].toNumber()),
+                          static_cast<float>(a[1].toNumber()),
+                          static_cast<float>(a[2].toNumber()),
+                          static_cast<float>(a[3].toNumber()));
+        }
+        return Value::Undefined();
+      })));
+  obj->defineData("clearRect", Value::Object(mRt.newNativeFunction(
+      "clearRect", [ctx](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 4) {
+          ctx->clearRect(static_cast<float>(a[0].toNumber()),
+                         static_cast<float>(a[1].toNumber()),
+                         static_cast<float>(a[2].toNumber()),
+                         static_cast<float>(a[3].toNumber()));
+        }
+        return Value::Undefined();
+      })));
+  obj->defineData("beginPath", Value::Object(mRt.newNativeFunction(
+      "beginPath", [ctx](Runtime&, Value, const std::vector<Value>&) {
+        ctx->beginPath();
+        return Value::Undefined();
+      })));
+  obj->defineData("moveTo", Value::Object(mRt.newNativeFunction(
+      "moveTo", [ctx](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 2) {
+          ctx->moveTo(static_cast<float>(a[0].toNumber()),
+                      static_cast<float>(a[1].toNumber()));
+        }
+        return Value::Undefined();
+      })));
+  obj->defineData("lineTo", Value::Object(mRt.newNativeFunction(
+      "lineTo", [ctx](Runtime&, Value, const std::vector<Value>& a) {
+        if (a.size() >= 2) {
+          ctx->lineTo(static_cast<float>(a[0].toNumber()),
+                      static_cast<float>(a[1].toNumber()));
+        }
+        return Value::Undefined();
+      })));
+  obj->defineData("closePath", Value::Object(mRt.newNativeFunction(
+      "closePath", [ctx](Runtime&, Value, const std::vector<Value>&) {
+        ctx->closePath();
+        return Value::Undefined();
+      })));
+  obj->defineData("stroke", Value::Object(mRt.newNativeFunction(
+      "stroke", [ctx](Runtime&, Value, const std::vector<Value>&) {
+        ctx->stroke();
+        return Value::Undefined();
+      })));
+  return obj;
+}
+
+JsObject* DomBridge::wrapEvent(dom::Event& ev) {
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostPtr = &ev;
+  obj->hostTag = "Event";
+  obj->defineData("type", Value::String(ev.type()));
+  obj->defineData("bubbles", Value::Bool(ev.bubbles()));
+  obj->defineData("cancelable", Value::Bool(ev.cancelable()));
+  obj->defineData("clientX", Value::Number(ev.clientX));
+  obj->defineData("clientY", Value::Number(ev.clientY));
+  obj->defineData("key", Value::String(ev.key));
+  obj->defineData("code", Value::String(ev.code));
+  obj->defineData("detail", Value::String(ev.detail));
+  obj->hostGetter = [this, &ev](Runtime&, const std::string& k) -> std::optional<Value> {
+    if (k == "defaultPrevented") return Value::Bool(ev.defaultPrevented());
+    if (k == "target") {
+      if (auto* n = dynamic_cast<dom::Node*>(ev.target())) {
+        return Value::Object(wrapNode(n));
+      }
+      return Value::Null();
+    }
+    if (k == "currentTarget") {
+      if (auto* n = dynamic_cast<dom::Node*>(ev.currentTarget())) {
+        return Value::Object(wrapNode(n));
+      }
+      return Value::Null();
+    }
+    return std::nullopt;
+  };
+  obj->defineData("stopPropagation", Value::Object(mRt.newNativeFunction(
+      "stopPropagation", [&ev](Runtime&, Value, const std::vector<Value>&) {
+        ev.stopPropagation();
+        return Value::Undefined();
+      })));
+  obj->defineData("stopImmediatePropagation", Value::Object(mRt.newNativeFunction(
+      "stopImmediatePropagation", [&ev](Runtime&, Value, const std::vector<Value>&) {
+        ev.stopImmediatePropagation();
+        return Value::Undefined();
+      })));
+  obj->defineData("preventDefault", Value::Object(mRt.newNativeFunction(
+      "preventDefault", [&ev](Runtime&, Value, const std::vector<Value>&) {
+        ev.preventDefault();
+        return Value::Undefined();
+      })));
+  return obj;
+}
+
+JsObject* DomBridge::wrapNode(dom::Node* node) {
+  if (!node) return nullptr;
+  if (node->nodeType() == dom::NodeType::Element) {
+    return wrapElement(static_cast<dom::Element*>(node));
+  }
+  auto it = mNodeCache.find(node);
+  if (it != mNodeCache.end()) return it->second;
+
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostPtr = node;
+  obj->hostTag = (node->nodeType() == dom::NodeType::Text) ? "Text" : "Node";
+  obj->hostGetter = [node](Runtime&, const std::string& key) -> std::optional<Value> {
+    if (key == "nodeType") return Value::Number(static_cast<double>(node->nodeType()));
+    if (key == "nodeName") return Value::String(node->nodeName());
+    if (key == "textContent" || key == "data") return Value::String(node->textContent());
+    return std::nullopt;
+  };
+  obj->hostSetter = [node](Runtime&, const std::string& key, const Value& v) -> bool {
+    if (key == "textContent" || key == "data") {
+      node->setTextContent(v.toString());
+      return true;
+    }
+    return false;
+  };
+  mNodeCache[node] = obj;
+  return obj;
+}
+
+JsObject* DomBridge::wrapElement(dom::Element* el) {
+  if (!el) return nullptr;
+  auto it = mNodeCache.find(el);
+  if (it != mNodeCache.end()) return it->second;
+
+  auto* obj = mRt.heap().allocate<JsObject>(ObjectKind::Host, mRt.objectProto());
+  obj->hostPtr = el;
+  obj->hostTag = "Element";
+  JsObject* styleProxy = BuildStyleProxy(el);
+  JsObject* classListProxy = BuildClassListProxy(el);
+
+  obj->hostGetter = [this, el, styleProxy, classListProxy](
+                        Runtime& rt, const std::string& key) -> std::optional<Value> {
+    if (key == "tagName" || key == "nodeName") return Value::String(el->tagName());
+    if (key == "localName") return Value::String(el->localName());
+    if (key == "nodeType") return Value::Number(1);
+    if (key == "id") return Value::String(el->id());
+    if (key == "className") return Value::String(el->className());
+    if (key == "textContent") return Value::String(el->textContent());
+    if (key == "innerHTML") return Value::String(el->innerHTML());
+    if (key == "outerHTML") return Value::String(el->outerHTML());
+    if (key == "value") return Value::String(el->inputValue);
+    if (key == "checked") return Value::Bool(el->checked);
+    if (key == "style") return Value::Object(styleProxy);
+    if (key == "classList") return Value::Object(classListProxy);
+    if (key == "parentElement") return Value::Object(wrapElement(el->parentElement()));
+    if (key == "firstElementChild") return Value::Object(wrapElement(el->firstElementChild()));
+    if (key == "lastElementChild") return Value::Object(wrapElement(el->lastElementChild()));
+    if (key == "nextElementSibling") return Value::Object(wrapElement(el->nextElementSibling()));
+    if (key == "previousElementSibling") return Value::Object(wrapElement(el->previousElementSibling()));
+    if (key == "childElementCount") return Value::Number(static_cast<double>(el->childElementCount()));
+    if (key == "children") {
+      std::vector<Value> kids;
+      for (const auto& ch : el->childNodes()) {
+        if (ch->nodeType() == dom::NodeType::Element) {
+          kids.push_back(Value::Object(wrapElement(static_cast<dom::Element*>(ch.get()))));
+        }
+      }
+      return Value::Object(rt.newArray(std::move(kids)));
+    }
+    return std::nullopt;
+  };
+  obj->hostSetter = [el](Runtime&, const std::string& key, const Value& v) -> bool {
+    if (key == "id") { el->setId(v.toString()); return true; }
+    if (key == "className") { el->setClassName(v.toString()); return true; }
+    if (key == "textContent") { el->setTextContent(v.toString()); return true; }
+    if (key == "innerHTML") { el->setInnerHTML(v.toString()); return true; }
+    if (key == "value") { el->inputValue = v.toString(); return true; }
+    if (key == "checked") { el->checked = v.toBoolean(); return true; }
+    return false;
+  };
+
+  auto defElFn = [&](const std::string& nm, NativeCallback fn) {
+    obj->defineData(nm, Value::Object(mRt.newNativeFunction(nm, std::move(fn))));
+  };
+
+  defElFn("getAttribute", [el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty() || !el->hasAttribute(a[0].toString())) return Value::Null();
+    return Value::String(el->getAttribute(a[0].toString()));
+  });
+  defElFn("setAttribute", [el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.size() >= 2) el->setAttribute(a[0].toString(), a[1].toString());
+    return Value::Undefined();
+  });
+  defElFn("removeAttribute", [el](Runtime&, Value, const std::vector<Value>& a) {
+    if (!a.empty()) el->removeAttribute(a[0].toString());
+    return Value::Undefined();
+  });
+  defElFn("hasAttribute", [el](Runtime&, Value, const std::vector<Value>& a) {
+    return Value::Bool(!a.empty() && el->hasAttribute(a[0].toString()));
+  });
+  defElFn("matches", [el](Runtime&, Value, const std::vector<Value>& a) {
+    return Value::Bool(!a.empty() && el->matches(a[0].toString()));
+  });
+  defElFn("closest", [this, el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Null();
+    return Value::Object(wrapElement(el->closest(a[0].toString())));
+  });
+  defElFn("querySelector", [this, el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Null();
+    return Value::Object(wrapElement(el->querySelector(a[0].toString())));
+  });
+  defElFn("querySelectorAll", [this, el](Runtime& rt, Value, const std::vector<Value>& a) {
+    std::vector<Value> out;
+    if (!a.empty()) {
+      for (auto* c : el->querySelectorAll(a[0].toString())) {
+        out.push_back(Value::Object(wrapElement(c)));
+      }
+    }
+    return Value::Object(rt.newArray(std::move(out)));
+  });
+  defElFn("appendChild", [this, el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Null();
+    dom::Node* child = UnwrapNode(a[0]);
+    if (!child) return Value::Null();
+    std::unique_ptr<dom::Node> owned;
+    if (mDetachedPool) {
+      auto it = mDetachedPool->find(child);
+      if (it != mDetachedPool->end()) {
+        owned = std::move(it->second);
+        mDetachedPool->erase(it);
+      }
+    }
+    if (!owned && child->parentNode()) {
+      owned = child->parentNode()->removeChild(child);
+    }
+    if (owned) el->appendChild(std::move(owned));
+    return a[0];
+  });
+  defElFn("removeChild", [this, el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.empty()) return Value::Null();
+    dom::Node* child = UnwrapNode(a[0]);
+    if (!child) return Value::Null();
+    auto removed = el->removeChild(child);
+    if (removed && mDetachedPool) {
+      (*mDetachedPool)[removed.get()] = std::move(removed);
+    }
+    return a[0];
+  });
+  defElFn("addEventListener", [this, el](Runtime&, Value, const std::vector<Value>& a) {
+    if (a.size() < 2 || !a[1].isCallable()) return Value::Undefined();
+    std::string type = a[0].toString();
+    JsObject* cb = a[1].objVal;
+    dom::EventListenerOptions opts;
+    if (a.size() > 2 && a[2].isBool()) opts.capture = a[2].boolVal;
+    el->addEventListener(type, [this, el, cb](dom::Event& ev) {
+      JsObject* jsEv = wrapEvent(ev);
+      mRt.call(Value::Object(cb), Value::Object(wrapElement(el)),
+               {Value::Object(jsEv)});
+    }, opts);
+    return Value::Undefined();
+  });
+  defElFn("dispatchEvent", [el](Runtime& rt, Value, const std::vector<Value>& a) {
+    if (a.empty() || !a[0].isObject()) return Value::Bool(false);
+    std::string type = a[0].objVal->get("type", &rt, a[0].objVal).toString();
+    bool bubbles = a[0].objVal->get("bubbles", &rt, a[0].objVal).toBoolean();
+    bool cancelable = a[0].objVal->get("cancelable", &rt, a[0].objVal).toBoolean();
+    dom::Event ev(type, bubbles, cancelable);
+    return Value::Bool(el->dispatchEvent(ev));
+  });
+  defElFn("click", [el](Runtime&, Value, const std::vector<Value>&) {
+    dom::Event ev("click", true, true);
+    el->dispatchEvent(ev);
+    return Value::Undefined();
+  });
+  defElFn("getContext", [this, el](Runtime&, Value, const std::vector<Value>& a) {
+    if (!a.empty() && a[0].toString() == "2d") {
+      return Value::Object(wrapCanvas2D(el->getContext2D()));
+    }
+    return Value::Null();
+  });
+
+  mNodeCache[el] = obj;
+  return obj;
+}
+
+std::vector<EvalResult> DomBridge::executeDocumentScripts(bool runTimers) {
+  std::vector<EvalResult> results;
+  auto scripts = mWindow.document().collectScriptBlocks();
+  for (const auto& code : scripts) {
+    results.push_back(mRt.evaluate(code));
+  }
+  if (runTimers) {
+    mRt.runAllTimers();
+  }
+  mRt.drainMicrotasks();
+  return results;
+}
+
+}  // namespace js

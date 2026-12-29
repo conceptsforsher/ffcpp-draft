@@ -1,0 +1,21 @@
+# Библиотека JavaScript-движка (архитектура SpiderMonkey) и WebIDL-моста к DOM
+
+add_library(js STATIC
+    value.cpp
+    frontend.cpp
+    vm.cpp
+    builtins.cpp
+    dom_bridge.cpp
+)
+
+target_include_directories(js
+    PUBLIC
+        ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(js
+    PUBLIC
+        dom
+    PRIVATE
+        ffcpp_warnings
+)
