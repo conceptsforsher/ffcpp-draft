@@ -65,7 +65,7 @@ static int tests_failed = 0;
 // Color Tests
 // ═══════════════════════════════════════════
 TEST(colors_basic) {
-    RGBAColor red = RGBAColor::red();
+    RGBAColor red = RGBAColor::color_red();
     ASSERT_EQ(red.red, 1.0f);
     ASSERT_EQ(red.green, 0.0f);
     ASSERT_EQ(red.blue, 0.0f);

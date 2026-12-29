@@ -63,10 +63,9 @@ struct RGBAColor {
     return {r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f};
   }
 
-  static constexpr RGBAColor red_color() noexcept { return {1.0f, 0.0f, 0.0f, 1.0f}; }
-  static constexpr RGBAColor red() noexcept { return {1.0f, 0.0f, 0.0f, 1.0f}; }
-  static constexpr RGBAColor green() noexcept { return {0.0f, 1.0f, 0.0f, 1.0f}; }
-  static constexpr RGBAColor blue() noexcept { return {0.0f, 0.0f, 1.0f, 1.0f}; }
+  static constexpr RGBAColor color_red() noexcept { return {1.0f, 0.0f, 0.0f, 1.0f}; }
+  static constexpr RGBAColor color_green() noexcept { return {0.0f, 1.0f, 0.0f, 1.0f}; }
+  static constexpr RGBAColor color_blue() noexcept { return {0.0f, 0.0f, 1.0f, 1.0f}; }
   static constexpr RGBAColor white() noexcept { return {1.0f, 1.0f, 1.0f, 1.0f}; }
   static constexpr RGBAColor black() noexcept { return {0.0f, 0.0f, 0.0f, 1.0f}; }
   static constexpr RGBAColor transparent() noexcept { return {0.0f, 0.0f, 0.0f, 0.0f}; }

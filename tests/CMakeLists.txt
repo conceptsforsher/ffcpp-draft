@@ -23,3 +23,7 @@ add_test(NAME style_engine_test COMMAND style_engine_test)
 add_executable(style_full_test style_full_test.cpp)
 target_link_libraries(style_full_test PRIVATE style)
 add_test(NAME style_full_test COMMAND style_full_test)
+
+add_executable(dom_test dom_test.cpp)
+target_link_libraries(dom_test PRIVATE dom)
+add_test(NAME dom_test COMMAND dom_test)

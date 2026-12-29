@@ -55,7 +55,7 @@ static int passed=0,failed=0;
 #define OK(x) if(!(x))throw std::runtime_error("assert")
 #define NEAR(a,b,e) if(std::abs((a)-(b))>(e))throw std::runtime_error("assert")
 
-T(color_red) { auto c=RGBAColor::red(); EQ(c.red,1.0f); EQ(c.green,0.0f); }
+T(color_red) { auto c=RGBAColor::color_red(); EQ(c.red,1.0f); EQ(c.green,0.0f); }
 T(color_named) { auto c=lookup_named_color("blue"); OK(c); EQ(c->blue,1.0f); }
 T(color_named_148) { OK(lookup_named_color("rebeccapurple")); OK(lookup_named_color("aliceblue")); }
 T(color_hex) { auto c=RGBAColor::from_u8(170,187,204); EQ(c.to_hex(),"#aabbcc"); }
