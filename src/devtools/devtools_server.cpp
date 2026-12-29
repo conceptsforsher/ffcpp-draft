@@ -571,7 +571,7 @@ std::string DevToolsServer::HandleStyleEditor(const std::string& type,
       std::string css = styleEls[i]->textContent();
       auto sheet = style::stylesheets::Stylesheet::parse(css, style::stylesheets::Origin::Author);
       oss << "{\"index\":" << i << ",\"inline\":true,\"ruleCount\":"
-          << (sheet ? sheet->rules.size() : size_t{0})
+          << (sheet ? sheet->style_rules.size() : size_t{0})
           << ",\"text\":\"" << EscapeJson(css) << "\"}";
     }
     const auto& ext = tab->window().document().externalStylesheets;
@@ -580,7 +580,7 @@ std::string DevToolsServer::HandleStyleEditor(const std::string& type,
       auto sheet = style::stylesheets::Stylesheet::parse(ext[j], style::stylesheets::Origin::Author);
       oss << "{\"index\":" << (styleEls.size() + j)
           << ",\"inline\":false,\"ruleCount\":"
-          << (sheet ? sheet->rules.size() : size_t{0})
+          << (sheet ? sheet->style_rules.size() : size_t{0})
           << ",\"text\":\"" << EscapeJson(ext[j]) << "\"}";
     }
     oss << "]}";
